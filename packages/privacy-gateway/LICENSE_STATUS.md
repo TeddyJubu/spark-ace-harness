@@ -1,10 +1,10 @@
-# 候选包许可状态
+# 许可与来源
 
-本目录是本地开发候选，未对外发布。
+脱敏运行代码及其中由 SparkACEHarness 项目提供的原生运行组件采用 [Apache License 2.0](LICENSE)。版权归属见仓库 [NOTICE](../../NOTICE)。
 
-原Harness来源为用户指定的privacy_gateway仓库new_lora分支，commit d956c27c03b8ec6ea139f7920d6c86c4ea4b9dec。其原pyproject元数据标注Apache-2.0，但本次源码快照未见根LICENSE／NOTICE。保留来源与原规则，不替权利人完成许可确认。
+原 Harness 源自 `privacy_gateway` 仓库的 `new_lora` 分支，提交 `d956c27c03b8ec6ea139f7920d6c86c4ea4b9dec`。上游 `pyproject.toml` 标注 Apache-2.0。原生运行器所用的 llama.cpp 及其衍生部分遵循 [MIT 许可证](native/LICENSE-llama.cpp)，第三方运行库沿用其各自的许可及声明。
 
-本次新增代码、独立推理代码及训练所得LoRA／定位头的对外许可尚待权利人确认。项目元数据使用LicenseRef-Pending，避免将待确认材料统一声明为Apache或MIT。正式开源前需补齐明确许可证、署名和第三方声明。
+配对 LoRA 权重（含 GGUF 转换件）和字符定位头由模型仓库另行分发，采用 Apache-2.0。
 
 原Spark-X2.6-1.7B基座由使用者自行从指定上游取得，遵循其自身许可证；基座权重、模型定义和Tokenizer不包含在本候选中，仅保存兼容版本与资产SHA信息。
 

@@ -10,7 +10,7 @@ SparkACEHarness 内置「文本脱敏」工作台，支持**本机离线**与 **
 | --- | --- | --- |
 | **Spark-X2.6-1.7B GGUF** | 单个 `.gguf` 文件 | 在应用「设置 → 模型」中直接下载或导入（[ModelScope GGUF 仓库](https://www.modelscope.cn/models/XHToken/Spark-X2.6-1.7B-GGUF/files)） |
 | **配对分词文件** | 模型包内置 `tokenizer/` 目录 | 随配对模型包分发；也可兼容官方完整基座分词文件（[ModelScope 基座仓库](https://www.modelscope.cn/models/XHToken/Spark-X2.6-1.7B/files)） |
-| **脱敏 LoRA 与定位头模型包** | 包含完整清单与权重的模型包目录 | 即将上线魔搭社区（ModelScope）支持应用自动拉取；当前可手动指定本地目录或先使用 API 模式 |
+| **脱敏 LoRA 与定位头模型包** | 包含完整清单与权重的模型包目录 | 在「文本脱敏」页面或脱敏设置中一键从 [ModelScope 脱敏模型包仓库](https://www.modelscope.cn/models/XHToken/Spark-X2.6-1.7B-deidentification) 自动拉取（约 134 MB，支持断点续传、SHA-256 校验与本地魔搭缓存复用），也可手动指定本地目录 |
 | **平台原生运行时** | 含 `runtime-manifest.json`、骨干库与定位头库的目录 | 使用配套平台预编译运行时，或按 [原生构建说明](native/README.md) 本地构建 |
 
 基座 GGUF 兼容 BF16（`Spark-X2.6-1.7B.gguf`）、Q8_0（`Spark-X2.6-1.7B-Q8_0.gguf`）与 Q4_K_M（`Spark-X2.6-1.7B-Q4_K_M.gguf`），加载前按 `runtime-manifest.json` 中的 `base_gguf_variants` 核验 SHA-256。
@@ -57,7 +57,7 @@ pnpm web
 
 | 资产 | 默认目录 |
 | --- | --- |
-| 配对模型包 | `<数据目录>/privacy/model-package/`（`manifest.json` 置于该目录根部） |
+| 配对模型包 | `<数据目录>/privacy/model-package/`（应用内从魔搭一键下载并校验 SHA-256 后自动落盘） |
 | 分词文件 | 优先读取模型包内置 `tokenizer/`，次选 `<数据目录>/privacy/tokenizer/` |
 | 原生运行时 | `<数据目录>/privacy/native/<平台目录>/` 或 `packages/privacy-gateway/native/<平台目录>/` |
 

@@ -1,12 +1,20 @@
 import { spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { existsSync } from 'node:fs'
+import os from 'node:os'
 import { fileURLToPath } from 'node:url'
 import path from 'node:path'
 import { readJson, writeJson } from '@sparkaceharness/core/storage'
 import { PythonEnvironment } from '@sparkaceharness/core/python-environment'
 
 import { privacyTextLimit } from '../shared/privacy.js'
+import {
+  defaultPrivacyPackageCatalog,
+  findReusablePackageDir,
+  installPrivacyPackage,
+  packageTotalBytes,
+  removePrivacyPackageFiles,
+} from './privacy-package.js'
 const SETTINGS_ENV = {
   backend: 'SPARKACE_PRIVACY_BACKEND',
   pipeline: 'SPARKACE_PRIVACY_PIPELINE',
@@ -114,10 +122,16 @@ export function createPrivacyService({
   abort,
   spawnWorker = spawn,
   timeoutMs = 240000,
+  packageCatalog = defaultPrivacyPackageCatalog(),
+  fetchImpl = fetch,
+  home = os.homedir(),
+  platform = process.platform,
 } = {}) {
   const packageDirectory = fileURLToPath(new URL('../../privacy-gateway/', import.meta.url))
   const sourceDirectory = fileURLToPath(new URL('../../privacy-gateway/src/', import.meta.url))
   const repository = fileURLToPath(new URL('../../../', import.meta.url))
+  const defaultPackageDir = assetsRoot ? path.join(assetsRoot, 'model-package') : ''
+  const totalPackageBytes = packageTotalBytes(packageCatalog)
   let worker = null
   let closed = false
   let settings = savedSettings ?? environmentSettings(env)
@@ -133,6 +147,9 @@ export function createPrivacyService({
   let initialSetup = Boolean(pythonEnvironment && (!pythonEnvironment.directory
     || !existsSync(path.join(pythonEnvironment.directory, '.sparkaceharness-lock.json'))))
   let pythonStage = 'idle'
+  let packageDownload = null
+  let packageJob = null
+  let packageAbort = null
 
   function status(progressId) {
     const environment = settings.python
@@ -143,6 +160,7 @@ export function createPrivacyService({
     if (stage === 'idle' && environment === 'preparing') stage = pythonStage
     const result = { stage, environment, initialSetup: !settings.python && initialSetup }
     if (activeTiming && progressId === activeTiming.id) result.timing = snapshotTiming(activeTiming, performance.now(), true)
+    if (packageDownload) result.packageDownload = { ...packageDownload }
     return result
   }
 
@@ -178,10 +196,35 @@ export function createPrivacyService({
     return api
   }
 
+  function detectNativeRuntime() {
+    const roots = [assetsRoot ? path.join(assetsRoot, 'native') : '', path.join(packageDirectory, 'native')].filter(Boolean)
+    const files = platform === 'darwin'
+      ? ['runtime-manifest.json', 'libspark17_backbone.dylib', 'libspark17_head.dylib']
+      : platform === 'win32'
+        ? ['runtime-manifest.json', 'spark17_backbone.dll', 'spark17_head.dll']
+        : null
+    if (!files) return ''
+    const hasAll = dir => Boolean(dir) && files.every(file => existsSync(path.join(dir, file)))
+    if (settings.runtime) return hasAll(settings.runtime) ? settings.runtime : ''
+    const subdirs = platform === 'darwin'
+      ? ['darwin-arm64']
+      : settings.device === 'cpu'
+        ? ['win32-x64']
+        : ['win32-x64-vulkan', 'win32-x64']
+    for (const root of roots) {
+      for (const subdir of subdirs) {
+        const candidate = path.join(root, subdir)
+        if (hasAll(candidate)) return candidate
+      }
+    }
+    return ''
+  }
+
   function readSettings() {
     const api = currentApi()
     const assets = localAssets()
-    const defaultPackageDir = assetsRoot ? path.join(assetsRoot, 'model-package') : ''
+    const packageManaged = Boolean(defaultPackageDir && existsSync(path.join(defaultPackageDir, 'manifest.json')))
+    const packageReusable = Boolean(!assets.modelPackage && !packageJob && findReusablePackageDir({ catalog: packageCatalog, home }))
     return {
       settings: { ...settings },
       revision,
@@ -189,8 +232,13 @@ export function createPrivacyService({
       readiness: {
         baseModel: Boolean(assets.baseModel),
         modelPackage: Boolean(assets.modelPackage),
+        nativeRuntime: Boolean(assets.nativeRuntime),
         apiModel: api.status === 'ok',
         defaultPackageDir,
+        packageManaged,
+        packageReusable,
+        packageTotalBytes: totalPackageBytes,
+        packageDownload: packageDownload ? { ...packageDownload } : null,
       },
     }
   }
@@ -198,10 +246,10 @@ export function createPrivacyService({
   function localAssets() {
     const managedBase = getLocalBase()
     const baseModel = settings.baseModel || (managedBase && existsSync(managedBase) ? managedBase : '')
-    const defaultPackage = assetsRoot ? path.join(assetsRoot, 'model-package') : ''
     const modelPackage = settings.modelPackage
-      || (defaultPackage && existsSync(path.join(defaultPackage, 'manifest.json')) ? defaultPackage : '')
-    return { baseModel, modelPackage }
+      || (defaultPackageDir && existsSync(path.join(defaultPackageDir, 'manifest.json')) ? defaultPackageDir : '')
+    const nativeRuntime = detectNativeRuntime()
+    return { baseModel, modelPackage, nativeRuntime }
   }
 
   function timedResult(result, timing, at) {
@@ -309,6 +357,79 @@ export function createPrivacyService({
     readSettings,
     status,
     prepareEnvironment,
+    downloadPackage() {
+      if (closed || !defaultPackageDir) return { status: 'failed' }
+      if (saving || preparing || worker?.pending) return { status: 'busy' }
+      if (packageJob) return { status: 'ok', packageDownload: { ...packageDownload } }
+      if (existsSync(path.join(defaultPackageDir, 'manifest.json'))) {
+        packageDownload = null
+        return { status: 'already_ready', ...readSettings() }
+      }
+      const reusable = Boolean(findReusablePackageDir({ catalog: packageCatalog, home }))
+      packageAbort = new AbortController()
+      const signal = packageAbort.signal
+      packageDownload = {
+        state: reusable ? 'verifying' : 'downloading',
+        received: 0,
+        total: totalPackageBytes,
+        currentFile: '',
+        fileIndex: 0,
+        fileCount: packageCatalog.files.length,
+        source: reusable ? 'cache' : 'modelscope',
+        error: '',
+      }
+      const job = installPrivacyPackage({
+        targetDir: defaultPackageDir,
+        catalog: packageCatalog,
+        fetchImpl,
+        home,
+        signal,
+        onProgress(update) {
+          if (packageJob !== job || signal.aborted) return
+          packageDownload = { ...update, error: '' }
+        },
+      }).then(() => {
+        if (packageJob !== job) return
+        packageDownload = null
+        revision = randomUUID()
+        if (worker && !worker.pending) void stopWorker(worker)
+      }).catch(error => {
+        if (packageJob !== job) return
+        if (signal.aborted || error?.name === 'AbortError' || closed) {
+          packageDownload = null
+          return
+        }
+        packageDownload = {
+          ...(packageDownload || { received: 0, total: totalPackageBytes, currentFile: '', fileIndex: 0, fileCount: packageCatalog.files.length, source: 'modelscope' }),
+          state: 'failed',
+          error: error?.message || '脱敏模型包下载失败，请检查网络后重试',
+        }
+      }).finally(() => {
+        if (packageJob === job) {
+          packageJob = null
+          packageAbort = null
+        }
+      })
+      packageJob = job
+      return { status: 'ok', packageDownload: { ...packageDownload } }
+    },
+    cancelPackageDownload() {
+      if (packageAbort) {
+        packageAbort.abort()
+      } else if (packageDownload?.state === 'failed') {
+        packageDownload = null
+      }
+      return { status: 'ok' }
+    },
+    async removePackage() {
+      if (closed || !defaultPackageDir) return { status: 'failed' }
+      if (saving || preparing || worker?.pending || packageJob) return { status: 'busy' }
+      if (worker) await stopWorker(worker)
+      await removePrivacyPackageFiles(defaultPackageDir)
+      packageDownload = null
+      revision = randomUUID()
+      return { status: 'ok', ...readSettings() }
+    },
     async saveSettings(input) {
       const next = validateSettings(input)
       if (!next) return { status: 'invalid_config' }
@@ -390,7 +511,8 @@ export function createPrivacyService({
     async close() {
       closed = true
       abort?.abort()
-      await Promise.all([preparing?.catch(() => {}), environmentPreparation])
+      packageAbort?.abort()
+      await Promise.all([preparing?.catch(() => {}), environmentPreparation, packageJob?.catch(() => {})])
       if (worker) await stopWorker(worker)
     },
   }

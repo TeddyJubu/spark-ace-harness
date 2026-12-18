@@ -32,13 +32,39 @@ export async function privacySettingsCall(method, ...args) {
   return body.result
 }
 
+export function formatBytesMB(bytes) {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 MB'
+  const mb = bytes / (1024 * 1024)
+  return `${mb >= 100 ? Math.round(mb) : mb.toFixed(1)} MB`
+}
+
+export function normalizePackageDownload(value) {
+  if (!value || typeof value !== 'object') return null
+  if (!['downloading', 'verifying', 'failed'].includes(value.state)) return null
+  return {
+    state: value.state,
+    received: Number.isFinite(value.received) ? value.received : 0,
+    total: Number.isFinite(value.total) ? value.total : 0,
+    currentFile: typeof value.currentFile === 'string' ? value.currentFile : '',
+    fileIndex: Number.isSafeInteger(value.fileIndex) ? value.fileIndex : 0,
+    fileCount: Number.isSafeInteger(value.fileCount) ? value.fileCount : 0,
+    source: value.source === 'cache' ? 'cache' : 'modelscope',
+    error: typeof value.error === 'string' ? value.error : '',
+  }
+}
+
 function normalizeReadiness(value) {
   const input = value && typeof value === 'object' ? value : {}
   return {
     baseModel: input.baseModel === true,
     modelPackage: input.modelPackage === true,
+    nativeRuntime: input.nativeRuntime === true,
     apiModel: input.apiModel === true,
     defaultPackageDir: typeof input.defaultPackageDir === 'string' ? input.defaultPackageDir : '',
+    packageManaged: input.packageManaged === true,
+    packageReusable: input.packageReusable === true,
+    packageTotalBytes: Number.isFinite(input.packageTotalBytes) ? input.packageTotalBytes : 0,
+    packageDownload: normalizePackageDownload(input.packageDownload),
   }
 }
 
@@ -59,21 +85,66 @@ const SAVE_MESSAGES = {
   failed: '保存失败，请稍后重试。',
 }
 
-export function PrivacySettings({ settings, apiModel, readiness, expandAdvanced = false, loading, onClose, onSaved }) {
+export function PrivacySettings({
+  settings,
+  apiModel,
+  readiness,
+  packageDownload = null,
+  onStartPackageDownload,
+  onCancelPackageDownload,
+  onPackageRemoved,
+  expandAdvanced = false,
+  loading,
+  onClose,
+  onSaved,
+}) {
   const t = useTranslation()
   const formId = useId()
   const [draft, setDraft] = useState(() => normalizePrivacySettings(settings))
   const [saving, setSaving] = useState(false)
+  const [removingPackage, setRemovingPackage] = useState(false)
   const [picking, setPicking] = useState(null)
   const [error, setError] = useState(null)
   const edit = (key, value) => { setDraft(current => ({ ...current, [key]: value })); setError(null) }
-  const close = () => { if (!saving && !picking) onClose() }
+  const close = () => { if (!saving && !picking && !removingPackage) onClose() }
 
-  const localReady = readiness?.baseModel && readiness?.modelPackage
+  const activeDownload = packageDownload ?? readiness?.packageDownload ?? null
+  const downloadingPackage = activeDownload?.state === 'downloading' || activeDownload?.state === 'verifying'
+  const downloadPercent = activeDownload?.total > 0
+    ? Math.min(100, Math.round((activeDownload.received / activeDownload.total) * 100))
+    : 0
+  const localReady = readiness?.baseModel && readiness?.modelPackage && readiness?.nativeRuntime
   const localBadge = localReady
     ? t('已就绪')
-    : !readiness?.baseModel ? t('缺 1.7B 模型') : t('缺脱敏模型包')
+    : !readiness?.baseModel
+      ? t('缺 1.7B 模型')
+      : !readiness?.modelPackage
+        ? (downloadingPackage ? t('下载中') : t('缺脱敏模型包'))
+        : t('缺原生运行时')
   const apiBadge = readiness?.apiModel ? t('已就绪') : t('待配置')
+
+  async function removeManagedPackage() {
+    if (removingPackage || saving || downloadingPackage) return
+    setRemovingPackage(true)
+    setError(null)
+    try {
+      const value = await privacySettingsCall('removePrivacyPackage')
+      if (value?.status !== 'ok') {
+        setError(value?.status === 'busy' ? SAVE_MESSAGES.busy : '删除脱敏模型包失败，请稍后重试。')
+        return
+      }
+      onPackageRemoved?.({
+        settings: normalizePrivacySettings(value.settings ?? settings),
+        revision: value.revision,
+        apiModel: typeof value.apiModel === 'string' ? value.apiModel : (apiModel || ''),
+        readiness: normalizeReadiness(value.readiness ?? readiness),
+      })
+    } catch {
+      setError('删除脱敏模型包失败，请稍后重试。')
+    } finally {
+      setRemovingPackage(false)
+    }
+  }
 
   async function pickPath(key, label, mode, extensions) {
     if (picking) return
@@ -185,20 +256,62 @@ export function PrivacySettings({ settings, apiModel, readiness, expandAdvanced 
           </div>
 
           {draft.backend === 'local' ? (
-            <div className={css.settingsRow}>
-              <div className={css.rowText}>
-                <span>{t('推理设备')}</span>
-                <small>{t('自动优先使用显卡加速，也可固定为 CPU')}</small>
+            <>
+              <div className={css.settingsRow}>
+                <div className={css.rowText}>
+                  <span>{t('脱敏模型包')}</span>
+                  <small>
+                    {downloadingPackage
+                      ? (activeDownload.state === 'verifying'
+                        ? t('正在校验完整性…')
+                        : t('正在从魔搭下载 · §0%（§1 / §2）', String(downloadPercent), formatBytesMB(activeDownload.received), formatBytesMB(activeDownload.total)))
+                      : activeDownload?.state === 'failed'
+                        ? t('下载失败：§0', activeDownload.error || t('请重试'))
+                        : draft.modelPackage
+                          ? t('已使用自定义目录')
+                          : readiness?.packageManaged
+                            ? t('已就绪（Spark-X2.6-1.7B 配对 LoRA 与定位头）')
+                            : readiness?.packageReusable
+                              ? t('检测到本机魔搭缓存，可直接校验复用')
+                              : t('来自魔搭社区，约 §0，支持断点续传', formatBytesMB(readiness?.packageTotalBytes || 140247697))}
+                  </small>
+                </div>
+                <div className={css.rowActions}>
+                  {downloadingPackage ? (
+                    <Button size="sm" variant="outline" onClick={() => onCancelPackageDownload?.()}>
+                      {t('取消')}
+                    </Button>
+                  ) : !draft.modelPackage && readiness?.packageManaged ? (
+                    <Button size="sm" variant="ghost" disabled={removingPackage} onClick={removeManagedPackage}>
+                      {removingPackage ? t('删除中…') : t('删除')}
+                    </Button>
+                  ) : !draft.modelPackage ? (
+                    <Button size="sm" variant="outline" onClick={() => onStartPackageDownload?.()}>
+                      {activeDownload?.state === 'failed'
+                        ? t('重试下载')
+                        : readiness?.packageReusable
+                          ? t('复用缓存')
+                          : t('下载模型包')}
+                    </Button>
+                  ) : null}
+                </div>
               </div>
-              <div className={css.segment} role="radiogroup" aria-label={t('推理设备')}>
-                <button type="button" role="radio" aria-checked={draft.device === 'auto'}
-                  className={clsx(css.segmentItem, draft.device === 'auto' && css.segmentActive)}
-                  onClick={() => edit('device', 'auto')}>{t('自动')}</button>
-                <button type="button" role="radio" aria-checked={draft.device === 'cpu'}
-                  className={clsx(css.segmentItem, draft.device === 'cpu' && css.segmentActive)}
-                  onClick={() => edit('device', 'cpu')}>CPU</button>
+
+              <div className={css.settingsRow}>
+                <div className={css.rowText}>
+                  <span>{t('推理设备')}</span>
+                  <small>{t('自动优先使用显卡加速，也可固定为 CPU')}</small>
+                </div>
+                <div className={css.segment} role="radiogroup" aria-label={t('推理设备')}>
+                  <button type="button" role="radio" aria-checked={draft.device === 'auto'}
+                    className={clsx(css.segmentItem, draft.device === 'auto' && css.segmentActive)}
+                    onClick={() => edit('device', 'auto')}>{t('自动')}</button>
+                  <button type="button" role="radio" aria-checked={draft.device === 'cpu'}
+                    className={clsx(css.segmentItem, draft.device === 'cpu' && css.segmentActive)}
+                    onClick={() => edit('device', 'cpu')}>CPU</button>
+                </div>
               </div>
-            </div>
+            </>
           ) : (
             <div className={css.apiRow}>
               <div className={css.rowText}>
@@ -218,8 +331,8 @@ export function PrivacySettings({ settings, apiModel, readiness, expandAdvanced 
               {draft.backend === 'local' && <>
                 {field('baseModel', '基座 GGUF 文件', t('留空复用本机 Spark-X2.6-1.7B。'), 'file', ['gguf'])}
                 {field('modelPackage', '脱敏模型包目录', readiness?.defaultPackageDir
-                  ? t('上线后自动从魔搭拉取至 §0；当前可手动指定本地目录。', readiness.defaultPackageDir)
-                  : t('配套 LoRA 与定位头目录（即将支持魔搭自动拉取），当前可手动指定。'), 'directory')}
+                  ? t('留空自动使用下载至 §0 的配对模型包，也可手动指定本地目录。', readiness.defaultPackageDir)
+                  : t('留空自动使用魔搭下载的配对模型包，也可手动指定本地目录。'), 'directory')}
                 {field('tokenizerPath', '分词文件目录', t('留空自动匹配基座分词文件。'), 'directory')}
                 {field('runtime', '原生运行时目录', t('留空使用应用内置运行时。'), 'directory')}
               </>}

@@ -4,7 +4,13 @@ import { useTranslation } from '../../i18n.js'
 import { useStore } from '../../store.js'
 import { Button } from '../../ui/primitives.jsx'
 import { Icon } from '../../ui/Icon.jsx'
-import { PrivacySettings, privacySettingsCall, readPrivacySettings } from './PrivacySettings.jsx'
+import {
+  PrivacySettings,
+  formatBytesMB,
+  normalizePackageDownload,
+  privacySettingsCall,
+  readPrivacySettings,
+} from './PrivacySettings.jsx'
 import { PrivacyProgress, validPrivacyTiming } from './PrivacyProgress.jsx'
 import { privacyTextLimit } from '../../../shared/privacy.js'
 import css from './PrivacyPage.module.css'
@@ -29,12 +35,12 @@ const STATUS_MESSAGES = {
   invalid_input: '文本为空或超过当前模式字数上限，请检查后重试。',
   missing_config: '当前模式尚未配置完整，请点击右上角检查设置。',
   base_missing: '未找到本机 Spark-X2.6-1.7B 模型，请先在「设置 → 模型」下载或导入。',
-  package_missing: '未找到脱敏模型包，请在脱敏设置的高级路径中指定模型包目录。',
+  package_missing: '未找到脱敏模型包，请在上方点击下载或于高级路径中指定目录。',
   api_unsupported: '当前 API 服务不受支持，请在「设置 → 模型」检查服务配置。',
   api_invalid_output: 'API 返回格式无效，请缩短文本或切换模型后重试。',
   api_auth_failed: 'API 认证失败，请在「设置 → 模型」检查密钥。',
   api_unavailable: '无法连接 API 服务，请检查网络或服务状态。',
-  assets_missing: '部分脱敏资源缺失，请在脱敏设置中核对文件路径。',
+  assets_missing: '脱敏原生运行时或模型资产缺失，请在脱敏设置中核对路径。',
   python_setup_failed: '脱敏环境准备失败，请重试或在设置中指定已有 Python。',
   timeout: '处理超时，请缩短文本后重试。',
   failed: '脱敏未完成，请检查设置后重试。',
@@ -103,6 +109,8 @@ export function PrivacyPage({ onBack }) {
   const [settingsOpen, setSettingsOpen] = useState(false)
   const [expandAdvanced, setExpandAdvanced] = useState(false)
   const [switchingBackend, setSwitchingBackend] = useState(false)
+  const [packageDownload, setPackageDownload] = useState(null)
+  const [startingPackageDownload, setStartingPackageDownload] = useState(false)
   const settingsTab = useStore(state => state.settingsTab)
   const previousSettingsTab = useRef(settingsTab)
   const inputFile = useRef(null)
@@ -115,39 +123,47 @@ export function PrivacyPage({ onBack }) {
   const pendingRef = useRef(false)
   const settingsSequence = useRef(0)
   const staleNotice = useRef(null)
+  const wasDownloadingRef = useRef(false)
   const settings = configuration?.settings
   const readiness = configuration?.readiness
   const limit = privacyTextLimit(settings?.pipeline)
   const characters = unicodeLength(source)
   const tooLong = characters > limit
+  const isDownloadingPackage = packageDownload?.state === 'downloading' || packageDownload?.state === 'verifying'
   const missingPrereq = settings
     ? settings.backend === 'local'
       ? (!readiness?.baseModel ? 'base_missing' : !readiness?.modelPackage ? 'package_missing' : null)
       : (!readiness?.apiModel ? 'api_missing' : null)
     : null
+  const missingRuntime = Boolean(settings?.backend === 'local' && readiness?.baseModel && readiness?.modelPackage && !readiness?.nativeRuntime)
   const canSubmit = !pending && !importing && !settingsLoading && !switchingBackend && Boolean(configuration) && environment === 'ready' && !missingPrereq && Boolean(source.trim()) && !tooLong
 
-  async function refreshSettings() {
+  async function refreshSettings({ silent = false } = {}) {
     const sequence = ++settingsSequence.current
-    setSettingsLoading(true)
-    setConfiguration(null)
+    if (!silent) {
+      setSettingsLoading(true)
+      setConfiguration(null)
+    }
     try {
       const value = await readPrivacySettings()
       if (mounted.current && sequence === settingsSequence.current) {
         if (configuration && configuration.revision !== value.revision) {
           invalidate()
-          setEnvironment(null)
+          if (!silent) setEnvironment(null)
         }
         setConfiguration(value)
+        const nextDownload = value.readiness?.packageDownload ?? null
+        setPackageDownload(nextDownload)
+        wasDownloadingRef.current = nextDownload?.state === 'downloading' || nextDownload?.state === 'verifying'
         return true
       }
     } catch {
-      if (mounted.current && sequence === settingsSequence.current) {
+      if (mounted.current && sequence === settingsSequence.current && !silent) {
         setNotice({ key: '无法读取脱敏设置，请稍后重试。', error: true })
       }
       return false
     } finally {
-      if (mounted.current && sequence === settingsSequence.current) setSettingsLoading(false)
+      if (mounted.current && sequence === settingsSequence.current && !silent) setSettingsLoading(false)
     }
   }
 
@@ -194,16 +210,29 @@ export function PrivacyPage({ onBack }) {
             setInitialSetup(value.initialSetup === true)
             settled = value.environment !== 'preparing'
           }
+          const nextDownload = normalizePackageDownload(value?.packageDownload)
+          const stillDownloading = nextDownload?.state === 'downloading' || nextDownload?.state === 'verifying'
+          if (wasDownloadingRef.current && !nextDownload) {
+            wasDownloadingRef.current = false
+            setPackageDownload(null)
+            void refreshSettings({ silent: true })
+          } else {
+            wasDownloadingRef.current = stillDownloading
+            setPackageDownload(nextDownload)
+          }
+          if (stillDownloading) settled = false
         }
       } catch { /* Status updates never interrupt the redaction request. */ }
       finally {
         clearTimeout(timeout)
-        if (!stopped && (pending || !settled)) timer = setTimeout(poll, pending ? PROGRESS_POLL_DELAY : PHASE_POLL_DELAY)
+        if (!stopped && (pending || isDownloadingPackage || !settled)) {
+          timer = setTimeout(poll, (pending || isDownloadingPackage) ? PROGRESS_POLL_DELAY : PHASE_POLL_DELAY)
+        }
       }
     }
     void poll()
     return () => { stopped = true; clearTimeout(timer); controller?.abort() }
-  }, [pending, configuration?.revision, environmentPoll])
+  }, [pending, configuration?.revision, environmentPoll, isDownloadingPackage])
 
   useEffect(() => {
     if (!pending) return
@@ -287,6 +316,52 @@ export function PrivacyPage({ onBack }) {
     }
   }
 
+  async function startPackageDownload() {
+    if (startingPackageDownload || isDownloadingPackage || pendingRef.current) return
+    setStartingPackageDownload(true)
+    setNotice(null)
+    try {
+      const value = await privacySettingsCall('downloadPrivacyPackage')
+      if (!mounted.current) return
+      if (value?.status === 'already_ready') {
+        await refreshSettings({ silent: true })
+        return
+      }
+      if (value?.status === 'busy') {
+        setNotice({ key: '脱敏任务进行中，请完成后再下载模型包。', error: true })
+        return
+      }
+      const next = normalizePackageDownload(value?.packageDownload)
+      if (value?.status === 'ok' && next) {
+        wasDownloadingRef.current = next.state === 'downloading' || next.state === 'verifying'
+        setPackageDownload(next)
+        setEnvironmentPoll(current => current + 1)
+        return
+      }
+      setNotice({ key: '无法启动脱敏模型包下载，请稍后重试。', error: true })
+    } catch {
+      if (mounted.current) setNotice({ key: '无法启动脱敏模型包下载，请稍后重试。', error: true })
+    } finally {
+      if (mounted.current) setStartingPackageDownload(false)
+    }
+  }
+
+  async function cancelPackageDownload() {
+    wasDownloadingRef.current = false
+    setPackageDownload(null)
+    try {
+      await privacySettingsCall('cancelPrivacyPackageDownload')
+    } catch { /* Ignore cancellation transport failures. */ }
+  }
+
+  function packageRemoved(value) {
+    if (!mounted.current) return
+    invalidate()
+    setConfiguration(value)
+    setPackageDownload(null)
+    wasDownloadingRef.current = false
+  }
+
   function settingsSaved(value) {
     if (!mounted.current) return
     settingsSequence.current += 1
@@ -295,6 +370,9 @@ export function PrivacyPage({ onBack }) {
     invalidate()
     activeRequest.current?.abort()
     setConfiguration(value)
+    setPackageDownload(value.readiness?.packageDownload ?? null)
+    wasDownloadingRef.current = value.readiness?.packageDownload?.state === 'downloading'
+      || value.readiness?.packageDownload?.state === 'verifying'
     setEnvironment(null)
     setSettingsLoading(false)
     setSettingsOpen(false)
@@ -526,32 +604,116 @@ export function PrivacyPage({ onBack }) {
             </section>
           )}
 
-          {environment === 'ready' && missingPrereq && (
+          {environment === 'ready' && missingPrereq === 'package_missing' && isDownloadingPackage && (
+            <section className={css.packageBanner} role="status" aria-live="polite">
+              <div className={css.packageBannerHead}>
+                <div className={css.packageBannerMain}>
+                  <span className={css.spinner} aria-hidden="true" />
+                  <div className={css.bannerText}>
+                    <strong>
+                      {t(packageDownload.state === 'verifying'
+                        ? (packageDownload.source === 'cache' ? '正在校验并复用本地缓存模型包' : '正在校验脱敏模型包完整性')
+                        : '正在从魔搭下载脱敏模型包')}
+                    </strong>
+                    <span className={css.packageMeta}>
+                      {packageDownload.total > 0
+                        ? `${Math.min(100, Math.round((packageDownload.received / packageDownload.total) * 100))}% · ${formatBytesMB(packageDownload.received)} / ${formatBytesMB(packageDownload.total)}`
+                        : t('准备中…')}
+                      {packageDownload.currentFile
+                        ? ` · ${packageDownload.currentFile} (${packageDownload.fileIndex}/${packageDownload.fileCount})`
+                        : ''}
+                    </span>
+                  </div>
+                </div>
+                <div className={css.setupActions}>
+                  <Button size="sm" variant="outline" onClick={cancelPackageDownload}>{t('取消')}</Button>
+                </div>
+              </div>
+              <div className={css.progressTrack} aria-hidden="true">
+                <div
+                  className={css.progressFill}
+                  style={{ width: `${packageDownload.total > 0 ? Math.min(100, Math.round((packageDownload.received / packageDownload.total) * 100)) : 0}%` }}
+                />
+              </div>
+            </section>
+          )}
+
+          {environment === 'ready' && missingPrereq === 'package_missing' && !isDownloadingPackage && (
+            <section className={clsx(css.setupBanner, packageDownload?.state === 'failed' && css.bannerError)}
+              role={packageDownload?.state === 'failed' ? 'alert' : 'status'}>
+              <Icon
+                name={packageDownload?.state === 'failed' ? 'warning-triangle-outline' : 'info-outline'}
+                size={16}
+                className={packageDownload?.state === 'failed' ? css.bannerIcon : css.setupIcon}
+              />
+              <div className={css.bannerText}>
+                <strong>
+                  {t(packageDownload?.state === 'failed'
+                    ? '脱敏模型包下载未完成'
+                    : readiness?.packageReusable
+                      ? '检测到本机魔搭脱敏模型包缓存'
+                      : '还差一步：下载脱敏模型包')}
+                </strong>
+                <span>
+                  {packageDownload?.state === 'failed'
+                    ? t('§0（已下载部分已保留，可断点续传）', packageDownload.error || t('网络连接中断'))
+                    : readiness?.packageReusable
+                      ? t('已就绪本机 1.7B 基座；可直接校验并复用本地缓存中的配对 LoRA 与定位头，无需重新下载。')
+                      : t('已就绪本机 1.7B 基座；从魔搭下载配对 LoRA 与定位头（约 §0），校验完成后即可离线使用。', formatBytesMB(readiness?.packageTotalBytes || 140247697))}
+                </span>
+              </div>
+              <div className={css.setupActions}>
+                <Button size="sm" variant="primary" disabled={startingPackageDownload || pending} onClick={startPackageDownload}>
+                  {startingPackageDownload
+                    ? t('准备中…')
+                    : packageDownload?.state === 'failed'
+                      ? t('重试下载')
+                      : readiness?.packageReusable
+                        ? t('一键复用缓存')
+                        : t('下载模型包')}
+                </Button>
+                <Button size="sm" variant="outline" onClick={() => openSettings(true)}>{t('手动指定目录')}</Button>
+                <Button size="sm" variant="ghost" disabled={switchingBackend} onClick={switchToApi}>
+                  {readiness?.apiModel ? t('切至 API 模式') : t('改用 API')}
+                </Button>
+              </div>
+            </section>
+          )}
+
+          {environment === 'ready' && missingPrereq && missingPrereq !== 'package_missing' && (
             <section className={css.setupBanner} role="status">
               <Icon name="info-outline" size={16} className={css.setupIcon} />
               <div className={css.bannerText}>
                 <strong>{t(missingPrereq === 'base_missing'
                   ? '本机离线脱敏需先准备 1.7B 模型'
-                  : missingPrereq === 'package_missing'
-                    ? '脱敏模型包尚未就绪（即将支持魔搭自动拉取）'
-                    : '尚未启用 API 模型服务')}</strong>
+                  : '尚未启用 API 模型服务')}</strong>
                 <span>{t(missingPrereq === 'base_missing'
                   ? '在「设置 → 模型」下载或导入 Spark-X2.6-1.7B，或改用 API 服务。'
-                  : missingPrereq === 'package_missing'
-                    ? '已就绪本机 1.7B 基座；配套 LoRA + 定位头即将上线魔搭支持自动下载，当前可先指定本地目录或切至 API 体验。'
-                    : '请在「设置 → 模型」启用一个 OpenAI 兼容服务后即可开始脱敏。')}</span>
+                  : '请在「设置 → 模型」启用一个 OpenAI 兼容服务后即可开始脱敏。')}</span>
               </div>
               <div className={css.setupActions}>
-                {missingPrereq === 'package_missing' ? (
-                  <Button size="sm" variant="outline" onClick={() => openSettings(true)}>{t('指定本地目录')}</Button>
-                ) : (
-                  <Button size="sm" variant="outline" onClick={() => useStore.getState().openSettings('models')}>{t('前往模型设置')}</Button>
-                )}
+                <Button size="sm" variant="outline" onClick={() => useStore.getState().openSettings('models')}>{t('前往模型设置')}</Button>
                 {settings?.backend === 'local' && (
                   <Button size="sm" variant="ghost" disabled={switchingBackend} onClick={switchToApi}>
                     {readiness?.apiModel ? t('切至 API 模式') : t('改用 API')}
                   </Button>
                 )}
+              </div>
+            </section>
+          )}
+
+          {environment === 'ready' && !missingPrereq && missingRuntime && (
+            <section className={css.setupBanner} role="status">
+              <Icon name="info-outline" size={16} className={css.setupIcon} />
+              <div className={css.bannerText}>
+                <strong>{t('本机离线脱敏还需平台原生运行时')}</strong>
+                <span>{t('1.7B 基座与脱敏模型包已就绪；请在设置中指定预编译原生运行时目录，或先切至 API 模式。')}</span>
+              </div>
+              <div className={css.setupActions}>
+                <Button size="sm" variant="outline" onClick={() => openSettings(true)}>{t('指定运行时目录')}</Button>
+                <Button size="sm" variant="ghost" disabled={switchingBackend} onClick={switchToApi}>
+                  {readiness?.apiModel ? t('切至 API 模式') : t('改用 API')}
+                </Button>
               </div>
             </section>
           )}
@@ -688,6 +850,10 @@ export function PrivacyPage({ onBack }) {
           settings={settings}
           apiModel={configuration?.apiModel}
           readiness={readiness}
+          packageDownload={packageDownload}
+          onStartPackageDownload={startPackageDownload}
+          onCancelPackageDownload={cancelPackageDownload}
+          onPackageRemoved={packageRemoved}
           expandAdvanced={expandAdvanced}
           loading={settingsLoading}
           onClose={() => { setSettingsOpen(false); setExpandAdvanced(false) }}

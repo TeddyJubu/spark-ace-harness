@@ -1,9 +1,8 @@
 import { useTranslation } from '../i18n.js'
-import { memo, useMemo, useRef, useState } from 'react'
+import { memo, useEffect, useMemo, useRef, useState } from 'react'
 import { Streamdown } from 'streamdown'
 import { cjk } from '@streamdown/cjk'
 import clsx from 'clsx'
-import { highlightToHtml } from './highlight.js'
 import codeCss from './CodeBlock.module.css'
 import css from './MarkdownText.module.css'
 
@@ -13,7 +12,19 @@ const SHIKI_PRE = { className: 'shiki css-variables', style: { backgroundColor: 
 export function CodeBlock({ code, lang, streaming = false }) {
   const t = useTranslation()
   const trimmed = code.endsWith('\n') ? code.slice(0, -1) : code
-  const html = useMemo(() => (streaming ? undefined : highlightToHtml(trimmed, lang)), [trimmed, lang, streaming])
+  const [highlight, setHighlight] = useState(null)
+  const shouldHighlight = !streaming && Boolean(lang)
+  useEffect(() => {
+    if (!shouldHighlight) return
+    let active = true
+    void import('./highlight.js').then(({ highlightToHtml }) => {
+      if (active) setHighlight(() => highlightToHtml)
+    }, () => {
+      // Keep the plain block readable and copyable if the optional chunk fails to load.
+    })
+    return () => { active = false }
+  }, [shouldHighlight])
+  const html = useMemo(() => (shouldHighlight ? highlight?.(trimmed, lang) : undefined), [shouldHighlight, highlight, trimmed, lang])
   const [copied, setCopied] = useState(false)
   const root = useRef(null)
   const copy = () => {

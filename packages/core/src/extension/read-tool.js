@@ -1,6 +1,6 @@
 import { createReadToolDefinition, detectSupportedImageMimeTypeFromFile } from '@earendil-works/pi-coding-agent'
 import { constants, readFileSync } from 'node:fs'
-import { access, readFile } from 'node:fs/promises'
+import { access, open, readFile } from 'node:fs/promises'
 import { isUtf8 } from 'node:buffer'
 import path from 'node:path'
 import { KEEP_RECENT_IMAGES } from './image-retention.js'
@@ -34,9 +34,9 @@ function evidenceReader() {
     if (!response.ok || payload.error || payload.result?.isError) throw new Error(text)
     return JSON.parse(text)
   }
-  return async (file, cwd) => {
+  return async (file, cwd, signal) => {
     const lines = []
-    const result = await call({ file: (path.relative(cwd, file) || file).split(path.sep).join('/'), max_chars: PAGE_CHARS })
+    const result = await call({ file: (path.relative(cwd, file) || file).split(path.sep).join('/'), max_chars: PAGE_CHARS }, signal)
     for (const block of result.blocks || []) lines.push(block.fragment ? block.fragment : `[${block.locator}] ${block.text}`)
     if (result.next_offset !== null && result.next_offset !== undefined) lines.push(`(Showing the first ${result.next_offset}/${result.total_blocks} blocks. Continue with skills_op_edge_evidence_read and offset: ${result.next_offset}.)`)
     return Buffer.from(lines.join('\n'))
@@ -51,15 +51,30 @@ export function registerReadTool(kernel, { cwd = process.cwd() } = {}) {
     operations: {
       access: file => access(file, constants.R_OK),
       detectImageMimeType: detectSupportedImageMimeTypeFromFile,
-      async readFile(file) {
-        if (office && OFFICE.test(file)) return office(file, cwd)
-        const buffer = await readFile(file)
-        // Text that Excel or Notepad on Chinese Windows saved as GB18030 is decoded, not refused.
-        const containsNul = buffer.includes(0)
-        if ((!containsNul && isUtf8(buffer)) || await detectSupportedImageMimeTypeFromFile(file)) return buffer
-        if (!containsNul && WINDOWS_TEXT.test(file)) {
-          try { return Buffer.from(new TextDecoder('gb18030', { fatal: true }).decode(buffer)) } catch { /* invalid encoding */ }
+      async readFile(file, options = {}) {
+        if (office && OFFICE.test(file)) return office(file, cwd, options?.signal)
+        // Sniff the first 8 KB before reading a whole file: large binaries are refused without loading them.
+        const handle = await open(file, 'r')
+        let sample
+        try {
+          const buffer = Buffer.alloc(8192)
+          const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0)
+          sample = buffer.subarray(0, bytesRead)
+        } finally { await handle.close() }
+        // UTF-16LE with a BOM is text, not a binary file full of NUL bytes.
+        if (sample[0] === 0xFF && sample[1] === 0xFE) {
+          const text = new TextDecoder('utf-16le').decode(await readFile(file))
+          return Buffer.from(text.replace(/^﻿/, ''))
         }
+        if (!sample.includes(0)) {
+          const buffer = await readFile(file)
+          // Text that Excel or Notepad on Chinese Windows saved as GB18030 is decoded, not refused.
+          if (isUtf8(buffer)) return buffer
+          if (WINDOWS_TEXT.test(file)) {
+            try { return Buffer.from(new TextDecoder('gb18030', { fatal: true }).decode(buffer)) } catch { /* invalid encoding */ }
+          }
+        }
+        if (await detectSupportedImageMimeTypeFromFile(file)) return readFile(file)
         const kind = path.extname(file) ? `The ${path.extname(file)} file` : 'The file'
         throw new Error(`read supports UTF-8 text and recognized images${office ? ', as well as Word, PowerPoint, Excel, and PDF' : ''}. ${kind} is binary or has an unrecognized encoding. Use a skill or parser for its format. Changing offset will not fix this.`)
       },

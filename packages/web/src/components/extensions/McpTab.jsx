@@ -5,8 +5,8 @@ import { Icon } from '../../ui/Icon.jsx'
 import { Button } from '../../ui/primitives.jsx'
 import { Field, MoreActions, Switch, inputClass } from '../forms.jsx'
 import { DetailHead, Dot, Empty, Group, ItemRow, List, Toggle } from './parts.jsx'
-import models from '../../ui/ModelsSection.module.css'
-import css from './extensions.module.css'
+import models from '../../ui/slim.module.css'
+import css from '../../ui/slim.module.css'
 
 export const NEW_SERVER = '+new', IMPORT_SERVERS = '+import'
 

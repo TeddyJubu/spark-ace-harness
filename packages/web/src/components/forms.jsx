@@ -2,9 +2,9 @@ import { useTranslation } from '../i18n.js'
 import { useState } from 'react'
 import { Button, Menu, MenuItem, Modal } from '../ui/primitives.jsx'
 import { Icon } from '../ui/Icon.jsx'
-import css from './forms.module.css'
-import models from '../ui/ModelsSection.module.css'
-import switchCss from '../ui/Switch.module.css'
+import css from '../ui/slim.module.css'
+import models from '../ui/slim.module.css'
+import switchCss from '../ui/slim.module.css'
 
 // Form controls shared by the settings dialog and the extensions page, in the deepseek-harness settings style.
 

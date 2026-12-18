@@ -22,6 +22,11 @@ export function inferenceLayouts(model, settings, devices) {
   if (requested === 'f16') return defaults(null)
   if (settings.gpuLayers === 0 || settings.device === 'none') return defaults('CPU 模式')
   if (selected.some(device => !device)) return defaults('未探测到所选设备')
+  const metal = device => /^MTL\d+$/i.test(device.id)
+  if (selected.some(metal) && selected.every(metal)) {
+    // Apple Metal (MTL0 on M5): flash attention with Q8 KV cache; there is no Vulkan V8 packing.
+    return { layouts: ['q8', 'default'], driver: selected[0].kv?.driver ?? 'metal', reason: null, draftDevice: null }
+  }
   if (selected.some(device => !/^Vulkan\d+$/.test(device.id))) return defaults('所选后端使用默认缓存')
   if (selected.some(device => !device.kv)) return defaults('运行时缺少 KV 能力信息')
   if (!selected.every(device => device.kv.q8)) return defaults('设备不支持 Q8')
@@ -37,6 +42,8 @@ export function inferenceLayouts(model, settings, devices) {
 
 export function inferenceArguments(layout, draft, device) {
   if (layout === 'default') return []
+  // The Apple Metal build supports flash attention and Q8 KV; the SWA cache-type and V8 token32 flags are Vulkan-only.
+  if (/^MTL\d+$/i.test(String(device || ''))) return ['--flash-attn', 'on', '--cache-type-k', 'q8_0', '--cache-type-v', 'q8_0']
   const cache = ['--flash-attn', 'on', '--cache-type-k', 'q8_0', '--cache-type-v', 'q8_0',
     '--cache-type-k-swa', 'f16', '--cache-type-v-swa', 'f16', layout === 'token32' ? '--kv-v-token32' : '--no-kv-v-token32']
   if (!draft) return cache

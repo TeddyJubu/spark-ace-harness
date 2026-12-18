@@ -6,7 +6,7 @@ import { diagnosticDetail, windowsEnvironment } from '../util/environment.js'
 
 export function childEnvironment(extra = {}, { platform = process.platform, environment = process.env } = {}) {
   const inherited = platform === 'win32' ? windowsEnvironment(environment, { user: true }) : {}
-  for (const key of ['PATH','HOME','TMPDIR','TEMP','TMP','LANG','LC_ALL']) if (environment[key]) inherited[key] = environment[key]
+  for (const key of ['PATH','HOME','TMPDIR','TEMP','TMP','LANG','LC_ALL','TZ']) if (environment[key]) inherited[key] = environment[key]
   // Do not inherit model keys, proxy configuration or unrelated runtime overrides.
   const env = { ...inherited, ...extra }
   if (platform === 'win32') {
@@ -45,7 +45,7 @@ export function launchProtocol({ executable, launcher, spawnProcess = spawn, arg
   let error = null, closed = false, timedOut = null, killTimer, watchdog
   const stderr = new OutputTail()
   const completion = new Promise(resolve => {
-    child.once('error', () => { error = new Error('无法启动内核，请检查可执行文件路径及运行依赖'); resolve(-1) })
+    child.once('error', () => { error = new Error('无法启动内核，请检查可执行文件路径及运行依赖'); closed = true; watchdog?.close(); clearTimeout(killTimer); resolve(-1) })
     child.once('close', code => {
       closed = true; watchdog?.close(); clearTimeout(killTimer); resolve(code)
     })
@@ -125,7 +125,13 @@ export class OutputTail {
   constructor() { this.chunks = []; this.size = 0; this.bytes = 0 }
   push(bytes) {
     try {
-      this.bytes += bytes.length; this.chunks.push(bytes); this.size += bytes.length
+      this.bytes += bytes.length
+      if (bytes.length >= TAIL_BYTES) {
+        // One large chunk is sliced to the tail instead of being kept whole.
+        this.chunks = [bytes.subarray(bytes.length - TAIL_BYTES)]; this.size = TAIL_BYTES
+        return
+      }
+      this.chunks.push(bytes); this.size += bytes.length
       while (this.size > TAIL_BYTES && this.chunks.length > 1) this.size -= this.chunks.shift().length
     } catch { /* Diagnostics must not interrupt a run. */ }
   }

@@ -6,7 +6,7 @@ import { useStore } from '../../store.js'
 import { Button } from '../../ui/primitives.jsx'
 import { Card, Fold, Row, Section, Status } from './parts.jsx'
 import { ConfirmDialog, Field, MoreActions, Switch, button, inputClass } from '../forms.jsx'
-import models from '../../ui/ModelsSection.module.css'
+import models from '../../ui/slim.module.css'
 
 const gb = bytes => `${(bytes / 1024 ** 3).toFixed(2)} GB`
 const RUNTIME = { loading: '加载中', ready: '运行中', stopped: '未运行' }

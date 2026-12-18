@@ -27,6 +27,7 @@
     "runtime:fetch:uv": "node scripts/fetch-uv.mjs",
     "build": "pnpm --filter @sparkaceharness/web build",
     "web": "node scripts/fetch-runtimes.mjs --allow-missing-chat-runtime && pnpm build && node packages/web/server/start.js",
-    "dev": "node scripts/fetch-runtimes.mjs --allow-missing-chat-runtime && node packages/web/server/start.js --dev"
+    "dev": "node scripts/fetch-runtimes.mjs --allow-missing-chat-runtime && node packages/web/server/start.js --dev",
+    "test:m5": "node --test packages/core/test/m5/*.test.js"
   }
 }

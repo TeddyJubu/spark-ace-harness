@@ -13,7 +13,8 @@ import { errorSignature, signatureText } from './error-loop.js'
 
 const FILE_NAME = /[\w一-鿿.-]+(?:\/[\w一-鿿.-]+)*\.(?:xlsx|xlsm|csv|tsv|docx|pdf|txt|md|json|pptx)\b/gi
 const LEGACY_ATTACHMENTS = '以下 JSON 是用户提供的附件内容'
-const GOAL_CHARS = 160
+// Long enough to keep every OfficeBench constraint (char caps, page limits, formatting rules) in view.
+const GOAL_CHARS = 800
 const RECENT_ERROR_CALLS = 2
 const SHOWN = 6
 const ELAPSED_SHOWN = 5
@@ -174,7 +175,7 @@ export function taskState({ request, start, messages, cwd, now = Date.now() }) {
 const list = (items, render) => items.slice(0, SHOWN).map(render).join(', ') + (items.length > SHOWN ? ` (${items.length} total)` : '')
 
 export function stateCard(state) {
-  const lines = [`Goal: ${state.goal}`]
+  const lines = state.goal ? [`Goal: ${state.goal}`] : []
   if (state.deliverables.length) lines.push(`Deliverables: ${list(state.deliverables, item => `${item.file} (${!item.made ? 'missing' : item.published ? 'published' : 'created, pending publication'})`)}`)
   if (state.inputs.length) {
     const unseen = state.inputs.filter(input => !input.seen)

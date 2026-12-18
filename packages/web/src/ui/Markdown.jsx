@@ -3,8 +3,8 @@ import { memo, useEffect, useMemo, useRef, useState } from 'react'
 import { Streamdown } from 'streamdown'
 import { cjk } from '@streamdown/cjk'
 import clsx from 'clsx'
-import codeCss from './CodeBlock.module.css'
-import css from './MarkdownText.module.css'
+import codeCss from './slim.module.css'
+import css from './slim.module.css'
 
 const SHIKI_PRE = { className: 'shiki css-variables', style: { backgroundColor: 'var(--shiki-background)', color: 'var(--shiki-foreground)' }, tabIndex: 0 }
 

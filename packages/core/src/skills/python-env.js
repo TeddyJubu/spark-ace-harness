@@ -75,19 +75,27 @@ export class PythonEnvironment {
       onProgress(step)
       const child = spawn(this.uv, args, { ...options, stdio: ['ignore', 'pipe', 'pipe'] })
       const output = []
-      for (const stream of [child.stdout, child.stderr]) readline.createInterface({ input: stream }).on('line', line => {
+      const readers = [child.stdout, child.stderr].map(stream => readline.createInterface({ input: stream }).on('line', line => {
         const text = line.trim()
         if (!text) return
         output.push(text); if (output.length > 40) output.shift()
         onProgress(`${step} · ${text}`)
-      })
-      let spawnError
-      child.once('error', error => { spawnError = error })
+      }))
+      let settled = false, spawnError
+      const finish = error => {
+        if (settled) return
+        settled = true
+        for (const reader of readers) reader.close()
+        if (error) reject(error); else resolve()
+      }
+      // A spawn failure emits 'error' and never 'close': reject and release the readers instead of hanging.
+      child.once('error', error => { spawnError = error; finish(signal?.aborted ? signal.reason : spawnError) })
       child.once('close', code => {
-        if (signal?.aborted) return reject(signal.reason)
-        if (spawnError) return reject(spawnError)
-        if (code === 0) return resolve()
-        reject(new Error(`准备技能 Python 环境失败（uv ${args[0]} ${args[1]}，退出码 ${code}）：${output.join('\n').slice(-1500)}`))
+        if (settled) return
+        if (signal?.aborted) return finish(signal.reason)
+        if (spawnError) return finish(spawnError)
+        if (code === 0) return finish()
+        finish(new Error(`准备技能 Python 环境失败（uv ${args[0]} ${args[1]}，退出码 ${code}）：${output.join('\n').slice(-1500)}`))
       })
     })
     onPhase('python_runtime')
@@ -100,7 +108,7 @@ export class PythonEnvironment {
       signal?.throwIfAborted()
       // Retry only public PyPI transport failures, with the same locked versions and hashes.
       const publicIndexFailed = /https:\/\/(pypi\.org|files\.pythonhosted\.org)\//.test(error.message) && /timed out|connection reset/i.test(error.message)
-      if (process.platform !== 'win32' || !publicIndexFailed || process.env.UV_DEFAULT_INDEX || process.env.UV_INDEX_URL || process.env.UV_INDEX) throw error
+      if (!publicIndexFailed || process.env.UV_DEFAULT_INDEX || process.env.UV_INDEX_URL || process.env.UV_INDEX) throw error
       await uv('通过 PyPI 镜像重试安装技能依赖', [...sync, '--default-index', this.fallbackIndex])
     }
     signal?.throwIfAborted()

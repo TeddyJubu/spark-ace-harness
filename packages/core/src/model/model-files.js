@@ -64,7 +64,7 @@ export async function downloadModelFile(filename, definition, { signal, progress
   if (offset > definition.size) throw new Error('断点文件超过模型大小，请移除下载后重试')
   if (offset < definition.size) {
     const response = await fetchImpl(definition.url, { signal, headers: offset ? { Range: `bytes=${offset}-`, 'Accept-Encoding': 'identity' } : { 'Accept-Encoding': 'identity' } })
-    if (!response.ok) throw new Error('模型下载失败：HTTP ' + response.status)
+    if (!response.ok) { await response.body?.cancel(); throw new Error('模型下载失败：HTTP ' + response.status) }
     if (offset && (response.status !== 206 || response.headers.get('content-range') !== `bytes ${offset}-${definition.size - 1}/${definition.size}`)) { await response.body?.cancel(); throw new Error('下载服务没有返回请求的完整断点范围') }
     if (!offset && response.status !== 200) { await response.body?.cancel(); throw new Error('模型下载响应不是完整文件') }
     let received = offset

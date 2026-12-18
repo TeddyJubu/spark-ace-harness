@@ -15,7 +15,7 @@ import { hasWorkspaceIntent } from './task-coach.js'
 
 export const MAX_ROUTED_SKILLS = 5
 const OUTPUT_WEIGHT = 20, INPUT_WEIGHT = 10, MAX_WORD_SCORE = 9
-const FILE_NAME = /[\w一-鿿./-]+\.(?:xlsx|xlsm|docx|pptx|pdf|md|csv|tsv|txt|json)\b/gi
+const FILE_NAME = /[\w一-鿿./-]+\.(?:xlsx|xlsm|docx|pptx|pdf|md|csv|tsv|txt|json|jpg|jpeg|png|webp|gif|bmp|heic|tif|tiff)\b/gi
 const extension = name => (name.match(/\.[a-z0-9]+$/i)?.[0] || '').toLowerCase()
 const occurrences = (text, word) => { let count = 0, at = text.indexOf(word); while (at >= 0) { count++; at = text.indexOf(word, at + word.length) } return count }
 
@@ -34,10 +34,9 @@ export function routeEdgeSkills({ text = '', context = '', files = [], workspace
   const explicitTypes = new Set(files.map(extension))
   const ambientTypes = new Set(workspaceFiles.map(extension))
   const lower = text.toLowerCase()
-  // Supplement the original vocabulary with whole-word English matches.
-  // Keep original scores for Chinese task text, including mixed terms such as Excel.
-  const chinese = /\p{Script=Han}/u.test(text.replace(FILE_NAME, ''))
-  const english = chinese ? [] : lower.match(/[a-z0-9]+/g) ?? []
+  // Whole-word English matches count beside Chinese text too: a mixed prompt such as
+  // "整理这个 spreadsheet 的 totals" still matches the English route vocabulary.
+  const english = lower.match(/[a-z0-9]+/g) ?? []
   const englishCounts = new Map()
   for (const word of english) englishCounts.set(word, (englishCounts.get(word) ?? 0) + 1)
   const scored = profiles.map(({ name, route = {} }, order) => {
@@ -52,13 +51,20 @@ export function routeEdgeSkills({ text = '', context = '', files = [], workspace
   // Ambient files sitting in a long-lived workspace only contribute when the message carries
   // attachments, skill vocabulary, deliverable names, or workspace/file intent (never on "你好").
   const useAmbient = explicit.size > 0 || hasWorkspaceIntent(text) || scored.some(item => item.output > 0 || item.words > 0)
-  return scored.map(item => ({
+  const ranked = scored.map(item => ({
     name: item.name,
     score: item.output + (item.explicitInput || (useAmbient ? item.ambientInput : 0)) + item.words,
     order: item.order,
   })).filter(item => item.score > 0)
     .sort((a, b) => b.score - a.score || a.order - b.order)
-    .slice(0, MAX_ROUTED_SKILLS).map(item => item.name)
+  // Creating or analysing a table and editing an existing workbook template are different jobs:
+  // when a new .xlsx deliverable is requested, edge-workbook only joins if the text asks to edit cells.
+  const names = ranked.map(item => item.name)
+  const newWorkbook = outputs.includes('.xlsx')
+  const editsCells = /(?:单元格|公式|修改|编辑|填写|\b(?:cell|cells|formula|formulas|edit|modify)\b)/i.test(text)
+  const filtered = newWorkbook && !editsCells && names.includes('edge-tables') && names.includes('edge-workbook')
+    ? ranked.filter(item => item.name !== 'edge-workbook') : ranked
+  return filtered.slice(0, MAX_ROUTED_SKILLS).map(item => item.name)
 }
 
 export const ACTIVE_SKILLS_HEADER = '<ActiveSkills>\nThese skills are active for this turn. Call their tools directly. Use skills_load for other skills as needed.'

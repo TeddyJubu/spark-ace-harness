@@ -100,7 +100,10 @@ export const useStore = create((set, get) => ({
   },
   async select(id) {
     const conversation = get().open[id] || await api('conversation', id)
-    set({ currentId: id, drawerOpen: false, open: { ...get().open, [id]: conversation } })
+    // Keep at most 5 opened transcripts in memory (leak #11).
+    const open = { ...get().open, [id]: conversation }
+    for (const key of Object.keys(open)) { if (Object.keys(open).length <= 5) break; if (key !== id) delete open[key] }
+    set({ currentId: id, drawerOpen: false, open })
     if (routeId() !== id) location.hash = `/c/${id}`
   },
   async rename(id, title) {

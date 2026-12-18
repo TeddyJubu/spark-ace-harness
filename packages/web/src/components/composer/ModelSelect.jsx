@@ -4,7 +4,7 @@ import clsx from 'clsx'
 import { useStore } from '../../store.js'
 import { Icon } from '../../ui/Icon.jsx'
 import { Menu, MenuItem } from '../../ui/primitives.jsx'
-import css from '../../ui/ModelSelect.module.css'
+import css from '../../ui/slim.module.css'
 
 /** The models a conversation can run on: every installed local model, plus the custom service when one is configured. */
 function modelChoices(settings, models) {

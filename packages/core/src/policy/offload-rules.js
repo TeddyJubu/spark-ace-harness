@@ -165,6 +165,8 @@ export function planOffload(entries, { cwd = process.cwd(), keep = KEEP_RECENT_T
         if (block.type === 'thinking' && index < lastUser) { changed = true; return [] }
         const reason = block.type === 'toolCall' && ((['write', 'edit'].includes(block.name) && offloaded.get(block.id)) || written.get(block.id))
         if (reason) {
+          // The deliverable draft (spec) is what the model revises before settle: keep it whole.
+          if (typeof block.arguments?.spec === 'string') return [block]
           changed = true
           const call = calls.find(item => item.id === block.id)
           return [{ ...block, arguments: stubArguments(call, reason) }]
@@ -195,5 +197,6 @@ export function planOffload(entries, { cwd = process.cwd(), keep = KEEP_RECENT_T
   const reprefill = tail - reclaimed
   // Pending edits accumulate until the batch is large enough to pay for re-prefilling the tail;
   // failed-call rewrites go out at once (they sit at the end, so the re-prefill is small).
-  return reclaimed >= clearAtLeast ? { edits, reclaimed, reprefill } : { edits: urgentEdits, reclaimed, reprefill }
+  // Only offload when the reclaim pays for re-prefilling the tail (CTX-03: reprefill was computed but ignored).
+  return reclaimed >= clearAtLeast && reclaimed > reprefill ? { edits, reclaimed, reprefill } : { edits: urgentEdits, reclaimed, reprefill }
 }

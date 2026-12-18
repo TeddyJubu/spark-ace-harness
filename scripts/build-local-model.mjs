@@ -95,47 +95,6 @@ export function repairDarwinRuntimeRpaths(runtimeDir, sourceRpath) {
 
 // MSVC 构建的 llama-server 依赖 VC++ 运行库与 OpenMP；随运行时一起放在 exe 旁（app-local），
 // 用户电脑没有安装 Visual C++ Redistributable 时也能启动。
-export const WINDOWS_REQUIRED_RUNTIME_DLLS = ['msvcp140.dll', 'vcomp140.dll', 'vcruntime140.dll', 'vcruntime140_1.dll']
-
-function newestChild(dir, pattern) {
-  if (!dir || !fs.existsSync(dir)) return null
-  const names = fs.readdirSync(dir).filter((name) => pattern.test(name))
-    .sort((a, b) => a.localeCompare(b, undefined, { numeric: true }))
-  return names.length ? path.join(dir, names[names.length - 1]) : null
-}
-
-export function findWindowsRedistDir({ env = process.env, arch = 'x64', spawnSyncImpl = spawnSync } = {}) {
-  const roots = []
-  if (env.VCToolsRedistDir) roots.push(env.VCToolsRedistDir)
-  const vswhere = path.join(env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)', 'Microsoft Visual Studio', 'Installer', 'vswhere.exe')
-  if (fs.existsSync(vswhere)) {
-    const result = spawnSyncImpl(vswhere, ['-latest', '-products', '*', '-requires', 'Microsoft.VisualStudio.Component.VC.Tools.x86.x64', '-property', 'installationPath'], { encoding: 'utf8' })
-    const installation = String(result.stdout || '').trim().split(/\r?\n/)[0]
-    const version = installation && newestChild(path.join(installation, 'VC', 'Redist', 'MSVC'), /^\d+\./)
-    if (version) roots.push(version)
-  }
-  for (const root of roots) {
-    const archDir = path.join(root, arch)
-    const crt = newestChild(archDir, /^Microsoft\.VC\d+\.CRT$/)
-    const openmp = newestChild(archDir, /^Microsoft\.VC\d+\.OpenMP$/)
-    if (crt && openmp) return { crt, openmp }
-  }
-  return null
-}
-
-export function copyWindowsRuntimeDlls(targetDir, redist) {
-  if (!redist) {
-    throw new Error('未找到 Visual C++ 运行库（Microsoft.VC*.CRT / OpenMP）。请在安装了“使用 C++ 的桌面开发”的 Visual Studio 环境中构建。')
-  }
-  for (const dir of [redist.crt, redist.openmp]) {
-    for (const name of fs.readdirSync(dir)) {
-      if (name.toLowerCase().endsWith('.dll')) fs.copyFileSync(path.join(dir, name), path.join(targetDir, name.toLowerCase()))
-    }
-  }
-  const missing = WINDOWS_REQUIRED_RUNTIME_DLLS.filter((name) => !fs.existsSync(path.join(targetDir, name)))
-  if (missing.length) throw new Error(`Visual C++ 运行库不完整，缺少：${missing.join(', ')}`)
-}
-
 export function buildConfigureArgs({ sourceDir, buildDir, platform, arch, backends, cpuVariants }) {
   const enabledBackends = new Set(backends)
   const args = [
@@ -155,7 +114,6 @@ export function buildConfigureArgs({ sourceDir, buildDir, platform, arch, backen
     '-DGGML_BACKEND_DL=ON',
     `-DGGML_METAL=${enabledBackends.has('metal') ? 'ON' : 'OFF'}`,
     `-DGGML_CUDA=${enabledBackends.has('cuda') ? 'ON' : 'OFF'}`,
-    `-DGGML_VULKAN=${enabledBackends.has('vulkan') ? 'ON' : 'OFF'}`,
     '-DGGML_NATIVE=OFF',
     // One CPU backend per instruction set level, chosen at run time for the user's CPU.
     `-DGGML_CPU_ALL_VARIANTS=${cpuVariants ? 'ON' : 'OFF'}`,
@@ -265,9 +223,6 @@ export async function main() {
   if (localArchive && (!sourceArchive || sourceOverride)) throw new Error('此构建目标不支持 --source-archive，或同时指定了 --source-dir')
   if (sourceArchive && repositoryOverride && !sourceOverride) throw new Error('此构建目标使用固定源码包，开发时可用 --source-archive 或 --source-dir 指定本地源')
   const useArchive = sourceArchive && !sourceOverride
-  if (backends.includes('vulkan') && (!process.env.VULKAN_SDK || !commandAvailable('glslc'))) {
-    throw new Error('构建 Vulkan 后端需要 Vulkan SDK（含 glslc）。Windows 上运行 winget install --id KhronosGroup.VulkanSDK，装好后重新打开终端再构建。')
-  }
   if (backends.includes('cuda') && !commandAvailable('nvcc')) throw new Error('构建 CUDA 后端需要 CUDA Toolkit（nvcc）')
   const targetDir = path.join(projectRoot, 'resources', 'local-model', 'runtime', target)
   const binaryName = platform === 'win32' ? 'llama-server.exe' : 'llama-server'
@@ -302,11 +257,6 @@ export async function main() {
   const configureArgs = buildConfigureArgs({ sourceDir, buildDir, platform, arch, backends, cpuVariants })
   if (useArchive) configureArgs.push(`-DLLAMA_BUILD_COMMIT=${commit.slice(0, 7)}`, '-DLLAMA_BUILD_NUMBER=0')
   run('cmake', configureArgs)
-  if (platform === 'win32') {
-    // A GCC (MinGW/MSYS2) llama-server prints its output on Windows and then may never exit.
-    const generator = fs.readFileSync(path.join(buildDir, 'CMakeCache.txt'), 'utf8').match(/^CMAKE_GENERATOR:INTERNAL=(.*)$/m)?.[1]
-    if (!generator?.startsWith('Visual Studio')) throw new Error(`Windows 推理引擎必须用 Visual Studio（MSVC）构建，当前 CMake 生成器为 ${generator}。请安装 Visual Studio Build Tools，并使用 Windows 版 CMake，不要用 MSYS2/MinGW 的 CMake 或 GCC`)
-  }
   run('cmake', [
     '--build', buildDir,
     '--config', 'Release',
@@ -324,7 +274,6 @@ export async function main() {
   copyRuntimeFiles(runtimeBinDir, targetDir)
   repairDarwinRuntimeRpaths(targetDir, runtimeBinDir)
   if (quantizer) fs.copyFileSync(path.join(sourceDir, 'docs', 'dspark-q8-backbone-tensor-types.txt'), path.join(targetDir, 'dspark-q8-backbone-tensor-types.txt'))
-  if (platform === 'win32') copyWindowsRuntimeDlls(targetDir, findWindowsRedistDir({ arch }))
   if (platform !== 'win32') fs.chmodSync(binaryPath, 0o755)
   const files = fs.readdirSync(targetDir).filter((name) => name !== 'runtime-manifest.json').sort()
   fs.writeFileSync(markerPath, JSON.stringify({

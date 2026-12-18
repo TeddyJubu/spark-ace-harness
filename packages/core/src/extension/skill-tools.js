@@ -90,6 +90,9 @@ export function registerSkillTools(kernel) {
   const retried = (name, schema, args) => {
     const previous = failed.get(name)
     if (!previous || !args || typeof args !== 'object' || Array.isArray(args)) return args
+    // Only fill fields left out of a retry that explicitly names the same output target; a call
+    // without an output (or aimed at a different file) must not inherit the old call's path.
+    if (!('output' in previous) || previous.output !== args.output) return args
     const missing = (schema?.required || []).filter(key => !(key in args) && key in previous)
     return missing.length ? { ...args, ...Object.fromEntries(missing.map(key => [key, previous[key]])) } : args
   }
@@ -103,7 +106,8 @@ export function registerSkillTools(kernel) {
       }
     }
     const response = await post(url, token, JSON.stringify({ jsonrpc: '2.0', id: toolCallId, method: 'tools/call', params: { name: tool.name, arguments: input } }), signal)
-    if (response.status !== 200) throw new Error('The skill tool connection expired. Send the message again.')
+    if (response.status === 413) throw new Error('Tool arguments exceed the 2 MB bridge limit (HTTP 413 Payload Too Large). Split the input or pass files by path.')
+    if (response.status !== 200) throw new Error(`The skill tool connection failed (HTTP ${response.status}). Send the message again.`)
     const payload = JSON.parse(response.text)
     if (payload.error || !Array.isArray(payload.result?.content)) throw new Error('The skill tool returned an invalid response')
     if (payload.result.isError) throw new Error(payload.result.content.map(c => c.text || '').join('\n'))

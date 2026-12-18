@@ -10,7 +10,14 @@
 // (EX-01) or kept reconsidering (PS-01). Work of that size belongs in tools.
 export const REPETITION_TYPE = 'sparkaceharness-runaway'
 export const CHECK_EVERY = 200          // characters of growth between checks (Hermes uses 200)
-export const THINKING_BUDGET = 16000    // characters of thinking per response (p99 of the ten-case run)
+// Thinking budget in tokens, not UTF-16 characters: a Chinese thought costs about one token per
+// character while English costs one per four, so a character cap was 4x looser for English.
+export const THINKING_BUDGET_TOKENS = 4000
+const WIDE = /[⺀-鿿가-힯豈-﫿︰-﹏＀-￯]/gu
+export const thinkingTokens = text => {
+  const wide = text.match(WIDE)?.length || 0
+  return wide + Math.ceil((text.length - wide) / 4)
+}
 const MIN_SPAN = 400                    // the loop must cover at least this many trailing characters
 const MIN_COPIES = 8                    // and repeat its unit at least this many times
 const MAX_PERIOD = 200                  // longest repeated unit considered
@@ -45,7 +52,7 @@ export function runawayVerdict({ thinking = '', text = '' }) {
     const unit = repeatedTail(value)
     if (unit) return { kind: 'repetition', field, unit }
   }
-  return thinking.length >= THINKING_BUDGET ? { kind: 'thinking-budget' } : null
+  return thinkingTokens(thinking) >= THINKING_BUDGET_TOKENS ? { kind: 'thinking-budget' } : null
 }
 
 const KEEP_THINKING = 1000

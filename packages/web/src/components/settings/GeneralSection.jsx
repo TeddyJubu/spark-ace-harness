@@ -3,7 +3,7 @@ import { useStore } from '../../store.js'
 import { Icon } from '../../ui/Icon.jsx'
 import { PermissionGlyph, TOOL_MODES } from '../composer/PermissionSelect.jsx'
 import { PreferenceRow, Row, Section } from './parts.jsx'
-import pref from '../../ui/PreferenceRow.module.css'
+import pref from '../../ui/slim.module.css'
 
 const THEMES = [
   { value: 'system', label: '跟随系统', icon: 'followsystem-outline' },

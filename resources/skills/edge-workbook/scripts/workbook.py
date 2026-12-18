@@ -13,6 +13,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import time as time_module
 from datetime import date, datetime, time
 from decimal import Decimal
 from pathlib import Path
@@ -64,16 +65,51 @@ def area(bounds):
     return address(top, left) if (top, left) == (bottom, right) else f"{address(top, left)}:{address(bottom, right)}"
 
 
+RECALC_CACHE_FILES = 20
+RECALC_CACHE_BYTES = 200 * 1024 * 1024
+
+
+def soffice():
+    found = shutil.which("soffice") or shutil.which("soffice.exe")
+    if found:
+        return found
+    mac = Path("/Applications/LibreOffice.app/Contents/MacOS/soffice")
+    return str(mac) if mac.is_file() else None
+
+
+def prune_cache(cache):
+    """LRU cap for the recalc cache: at most 20 files and 200 MB (leak #13)."""
+    try:
+        entries = [(item, item.stat()) for item in cache.iterdir() if item.is_file() and item.suffix == ".xlsx"]
+    except OSError:
+        return
+    entries.sort(key=lambda pair: pair[1].st_mtime, reverse=True)
+    total = 0
+    for index, (item, stat) in enumerate(entries):
+        total += stat.st_size
+        if index >= RECALC_CACHE_FILES or total > RECALC_CACHE_BYTES:
+            try:
+                item.unlink()
+            except OSError:
+                pass
+
+
 def recalculated(file):
     """A copy of the workbook with every formula computed by LibreOffice, kept per content digest.
     A workbook saved by Excel carries its own results and is read as it is; one saved by a program
     (this skill's edit included) has none, and its formulas are worked out here."""
-    digest = hashlib.sha256(file.read_bytes()).hexdigest()[:24]
+    with open(file, "rb") as stream:
+        digest = hashlib.file_digest(stream, "sha256").hexdigest()[:24]
     cache = Path(tempfile.gettempdir()) / "sparkaceharness-workbook-recalc"
     target = cache / f"{digest}.xlsx"
     if target.is_file():
+        try:
+            os_utime = time_module.time()
+            target.touch()
+        except OSError:
+            pass
         return target
-    office = shutil.which("soffice") or shutil.which("soffice.exe")
+    office = soffice()
     if not office:
         raise ValueError(f"Formula results in {file.name} need recalculation. Install LibreOffice and retry.")
     cache.mkdir(parents=True, exist_ok=True)
@@ -81,12 +117,16 @@ def recalculated(file):
         source = Path(temporary) / f"{digest}{file.suffix.lower()}"
         shutil.copyfile(file, source)
         profile = (Path(temporary) / "profile").resolve().as_uri()
-        subprocess.run([office, "-env:UserInstallation=" + profile, "--headless", "--convert-to", "xlsx:Calc MS Excel 2007 XML",
-                        "--outdir", temporary, str(source)], capture_output=True, text=True, check=True, timeout=600)
+        try:
+            subprocess.run([office, "-env:UserInstallation=" + profile, "--headless", "--convert-to", "xlsx:Calc MS Excel 2007 XML",
+                            "--outdir", temporary, str(source)], capture_output=True, text=True, check=True, timeout=600)
+        except Exception as error:
+            raise ValueError(f"LibreOffice recalculation failed for {file.name}: {str(error)[:200]}") from None
         produced = Path(temporary) / f"{digest}.xlsx"
         if not produced.is_file():
             raise ValueError("LibreOffice did not produce a result for " + file.name)
         shutil.move(produced, target)
+    prune_cache(cache)
     return target
 
 
@@ -108,9 +148,29 @@ class Book:
         self.formulas = load_workbook(self.file, keep_vba=self.file.suffix.lower() == ".xlsm")
         self.values = load_workbook(self.file, data_only=True)
         self.recalculated = False
-        if stale(self.formulas, self.values):
-            self.values = load_workbook(recalculated(self.file), data_only=True)
-            self.recalculated = True
+        try:
+            if stale(self.formulas, self.values):
+                self.values.close()
+                self.values = load_workbook(recalculated(self.file), data_only=True)
+                self.recalculated = True
+        except Exception:
+            self.close()
+            raise
+
+    def close(self):
+        for workbook in (getattr(self, "values", None), getattr(self, "formulas", None)):
+            try:
+                if workbook is not None:
+                    workbook.close()
+            except Exception:
+                pass
+        self.values = self.formulas = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
 
     def sheet(self, name):
         if name in self.formulas.sheetnames:
@@ -237,19 +297,19 @@ def sheet_rows(book):
 
 
 def connect(book):
-    connection = duckdb.connect()
-    with tempfile.TemporaryDirectory() as temporary:
-        for name, rows, columns in (
-            ("cells", cell_rows(book), "sheet VARCHAR, address VARCHAR, row BIGINT, col VARCHAR, col_no BIGINT, number DECIMAL(38,12), text VARCHAR, formula VARCHAR, format VARCHAR, refs VARCHAR[]"),
-            ("sheets", sheet_rows(book), "sheet VARCHAR, hidden BOOLEAN, protected BOOLEAN, used_range VARCHAR, last_cell VARCHAR, last_row BIGINT, last_col VARCHAR"),
-        ):
-            source = Path(temporary) / f"{name}.jsonl"
-            source.write_text("\n".join(json.dumps(row, ensure_ascii=False) for row in rows), encoding="utf-8")
-            spec = ", ".join(f"{part.split()[0]}: '{part.split(' ', 1)[1]}'" for part in columns.split(", "))
-            if rows:
-                connection.execute(f"CREATE TABLE {name} AS SELECT * FROM read_json('{source.as_posix()}', format='newline_delimited', columns={{{spec}}})")
-            else:
-                connection.execute(f"CREATE TABLE {name} ({columns})")
+    # No external file/network access from SQL: read_text('/etc/hosts') and friends stay refused.
+    connection = duckdb.connect(config={"enable_external_access": False, "autoinstall_known_extensions": False,
+                                        "autoload_known_extensions": False, "python_enable_replacements": False})
+    cell_columns = ["sheet", "address", "row", "col", "col_no", "number", "text", "formula", "format", "refs"]
+    sheet_columns = ["sheet", "hidden", "protected", "used_range", "last_cell", "last_row", "last_col"]
+    connection.execute("CREATE TABLE cells (sheet VARCHAR, address VARCHAR, row BIGINT, col VARCHAR, col_no BIGINT, number DECIMAL(38,12), text VARCHAR, formula VARCHAR, format VARCHAR, refs VARCHAR[])")
+    connection.execute("CREATE TABLE sheets (sheet VARCHAR, hidden BOOLEAN, protected BOOLEAN, used_range VARCHAR, last_cell VARCHAR, last_row BIGINT, last_col VARCHAR)")
+    cells = [tuple(row.get(column) for column in cell_columns) for row in cell_rows(book)]
+    if cells:
+        connection.executemany(f"INSERT INTO cells VALUES ({','.join('?' for _ in cell_columns)})", cells)
+    sheets = [tuple(row.get(column) for column in sheet_columns) for row in sheet_rows(book)]
+    if sheets:
+        connection.executemany(f"INSERT INTO sheets VALUES ({','.join('?' for _ in sheet_columns)})", sheets)
     return connection
 
 
@@ -303,7 +363,11 @@ def shown(value):
 def view(file, base, sheet=None, cells=None):
     """No sheet: every sheet's state, used range and what it holds. A sheet: its regions and its
     top-left corner. A range: the cells as a grid, formulas with their results."""
-    book = Book(Path(base) / file)
+    with Book(Path(base) / file) as book:
+        return _view(book, sheet, cells)
+
+
+def _view(book, sheet=None, cells=None):
     if sheet is None:
         return overview(book)
     ws = book.sheet(sheet)
@@ -390,16 +454,16 @@ def overview(book):
 
 
 def query(file, base, sql):
-    book = Book(Path(base) / file)
-    with connect(book) as connection:
-        columns, rows = run_select(connection, sql)
-    result = {"columns": columns, "row_count": len(rows), "rows": [[shown(v) for v in row] for row in rows[:QUERY_ROWS]]}
-    if len(rows) > QUERY_ROWS:
-        result["more"] = (f"Showing the first {QUERY_ROWS} rows. row_count is the full count. Compute totals with SUM(number) and COUNT(*). "
-                          "Pass this SELECT to workbook_edit to apply changes to all matching cells.")
-    if book.recalculated:
-        result["recalculated"] = "Formula results recalculated"
-    return result
+    with Book(Path(base) / file) as book:
+        with connect(book) as connection:
+            columns, rows = run_select(connection, sql)
+        result = {"columns": columns, "row_count": len(rows), "rows": [[shown(v) for v in row] for row in rows[:QUERY_ROWS]]}
+        if len(rows) > QUERY_ROWS:
+            result["more"] = (f"Showing the first {QUERY_ROWS} rows. row_count is the full count. Compute totals with SUM(number) and COUNT(*). "
+                              "Pass this SELECT to workbook_edit to apply changes to all matching cells.")
+        if book.recalculated:
+            result["recalculated"] = "Formula results recalculated"
+        return result
 
 
 # ---------- editing ----------
@@ -414,9 +478,8 @@ DIGIT_WIDTH = {("calibri", 11): 7, ("calibri", 10): 7, ("calibri", 12): 8, ("apt
 def digit_width(wb):
     font = wb._fonts[0]
     key = ((font.name or "").casefold(), int(round(font.sz or 11)))
-    if key not in DIGIT_WIDTH:
-        raise ValueError(f"Cannot convert widths for the workbook default font {font.name} {font.sz}.")
-    return DIGIT_WIDTH[key]
+    # Unknown fonts (macOS PingFang, custom themes) fall back to the common 7px digit width.
+    return DIGIT_WIDTH.get(key, 7)
 
 
 def stored_width(characters, mdw):
@@ -635,32 +698,35 @@ def shown_result(value):
 def edit(file, base, spec):
     """Applies the spec's steps in order to the workbook itself, saves it and recalculates it."""
     path = Path(base) / file
-    book = Book(path)
-    reports = []
-    with connect(book) as connection:
-        planned = steps(spec, connection)
-    results = {(ws.title, cell.coordinate): plain(book.value(ws, cell.coordinate))
-               for ws in book.formulas.worksheets for cell in stored_cells(ws) if is_formula(cell.value)}
-    # Every step reads the workbook as it was before the edit: a later step that should see an
-    # earlier one's change goes into a second edit call.
-    for step in planned:
-        reports.append(apply(book, step))
-    if book.file.suffix.lower() == ".xlsm" and book.formulas.vba_archive is None:
-        raise ValueError("Saving would lose unreadable macros")
-    book.formulas.calculation.fullCalcOnLoad = True
-    with tempfile.TemporaryDirectory(dir=path.parent) as temporary:
-        candidate = Path(temporary) / path.name
-        book.formulas.save(candidate)
-        candidate.replace(path)
-    after = Book(path)
-    errors = []
-    for ws in after.formulas.worksheets:
-        for cell in stored_cells(ws):
-            value = after.value(ws, cell.coordinate) if is_formula(cell.value) else None
-            if isinstance(value, str) and value.startswith("#"):
-                errors.append(f"{ws.title}!{cell.coordinate} {value}")
+    with Book(path) as book:
+        reports = []
+        with connect(book) as connection:
+            planned = steps(spec, connection)
+        results = {(ws.title, cell.coordinate): plain(book.value(ws, cell.coordinate))
+                   for ws in book.formulas.worksheets for cell in stored_cells(ws) if is_formula(cell.value)}
+        # Every step reads the workbook as it was before the edit: a later step that should see an
+        # earlier one's change goes into a second edit call.
+        for step in planned:
+            reports.append(apply(book, step))
+        if book.file.suffix.lower() == ".xlsm" and book.formulas.vba_archive is None:
+            raise ValueError("Saving would lose unreadable macros")
+        book.formulas.calculation.fullCalcOnLoad = True
+        with tempfile.TemporaryDirectory(dir=path.parent) as temporary:
+            candidate = Path(temporary) / path.name
+            book.formulas.save(candidate)
+            # Validate and recalculate the candidate BEFORE replacing the original: a failed
+            # recalculation (missing LibreOffice, formula error) leaves the file on disk untouched.
+            with Book(candidate) as after:
+                errors = []
+                for ws in after.formulas.worksheets:
+                    for cell in stored_cells(ws):
+                        value = after.value(ws, cell.coordinate) if is_formula(cell.value) else None
+                        if isinstance(value, str) and value.startswith("#"):
+                            errors.append(f"{ws.title}!{cell.coordinate} {value}")
+                changes = changed_results(after, results)
+            candidate.replace(path)
     result = {"file": path.name, "steps": reports, "saved": "Saved and recalculated formulas"}
-    if changes := changed_results(after, results):
+    if changes:
         result["changed_results"] = changes
     if errors:
         result["formula_errors"] = errors[:10] + ([f"… {len(errors)} total"] if len(errors) > 10 else [])

@@ -15,30 +15,39 @@ from pypdf import PdfReader
 _PPT_NS = {"a": "http://schemas.openxmlformats.org/drawingml/2006/main"}
 
 
+_A = _PPT_NS["a"]
+
+
 def _extract_xml_lines(xml_bytes):
     root = ET.fromstring(xml_bytes)
     lines = []
-    # Walk tables first or in document order: emit table rows as pipe-delimited lines and normal paragraphs as lines.
-    seen_p = set()
-    for tbl in root.findall(".//a:tbl", _PPT_NS):
-        for tr in tbl.findall("./a:tr", _PPT_NS):
+
+    def table_lines(tbl):
+        for tr in tbl.findall(f"{{{_A}}}tr"):
             cells = []
-            for tc in tr.findall("./a:tc", _PPT_NS):
+            for tc in tr.findall(f"{{{_A}}}tc"):
                 paras = []
-                for p in tc.findall(".//a:p", _PPT_NS):
-                    seen_p.add(id(p))
-                    t = "".join(n.text or "" for n in p.findall(".//a:t", _PPT_NS)).strip()
+                for p in tc.findall(f".//{{{_A}}}p"):
+                    t = "".join(n.text or "" for n in p.findall(f".//{{{_A}}}t")).strip()
                     if t:
                         paras.append(t)
                 cells.append(" / ".join(paras))
             if any(cells):
                 lines.append(" | ".join(cells))
-    for p in root.findall(".//a:p", _PPT_NS):
-        if id(p) in seen_p:
-            continue
-        t = "".join(n.text or "" for n in p.findall(".//a:t", _PPT_NS)).strip()
-        if t:
-            lines.append(t)
+
+    def walk(element):
+        # Document order: paragraphs and tables appear in the order the slide author placed them.
+        for child in element:
+            if child.tag == f"{{{_A}}}tbl":
+                table_lines(child)
+            elif child.tag == f"{{{_A}}}p":
+                t = "".join(n.text or "" for n in child.findall(f".//{{{_A}}}t")).strip()
+                if t:
+                    lines.append(t)
+            else:
+                walk(child)
+
+    walk(root)
     return lines
 
 
@@ -55,7 +64,7 @@ def serial(value):
     return value.isoformat() if hasattr(value, "isoformat") else value
 
 
-def extract(file):
+def extract(file, warnings=None):
     file = Path(file)
     suffix = file.suffix.lower()
     blocks = []
@@ -78,33 +87,55 @@ def extract(file):
         try:
             for sheet in wb:
                 values = cached[sheet.title]
-                # A blank cell stays in the row text: dropped, every later value moved one column
-                # left and a missing score read as the next column's (HR-01, 20261120).
+                # A blank cell stays in the row text as an empty field: dropped, every later value moved
+                # one column left and a missing score read as the next column's (HR-01, 20261120).
+                # Blank cells are never printed as literal （空） (SKL-03: the model copied it into deliverables).
                 span = None
-                for row_index, row in enumerate(sheet, 1):
+                for row_index, (row, cached_row) in enumerate(zip(sheet.iter_rows(), values.iter_rows()), 1):
                     row = list(row)
+                    cached_cells = list(cached_row)
                     filled = [i for i, c in enumerate(row) if c.value is not None]
                     if not filled:
                         continue
                     span = span or (filled[0], filled[-1] + 1)   # the first row with values sets the columns
-                    shown = row[min(span[0], filled[0]):max(span[1], filled[-1] + 1)]
-                    cells = [{"cell": c.coordinate, "value": serial(c.value), "type": c.data_type,
-                              "format": c.number_format, "cached": serial(values[c.coordinate].value) if c.data_type == "f" else None}
-                             for c in row if c.value is not None]
+                    cells, texts = [], []
+                    for index, c in enumerate(row):
+                        if c.value is None:
+                            continue
+                        cached_value = cached_cells[index].value if index < len(cached_cells) and c.data_type == "f" else None
+                        cells.append({"cell": c.coordinate, "value": serial(c.value), "type": c.data_type,
+                                      "format": c.number_format, "cached": serial(cached_value)})
+                    for index in range(min(span[0], filled[0]), max(span[1], filled[-1] + 1)):
+                        c = row[index] if index < len(row) else None
+                        if c is None or c.value is None:
+                            texts.append("")
+                        elif c.data_type == "f":
+                            cached_value = cached_cells[index].value if index < len(cached_cells) else None
+                            # Show the saved result beside the formula: read-tool prints only block.text.
+                            texts.append(str(serial(c.value)) if cached_value is None else f"{serial(c.value)} = {serial(cached_value)}")
+                        else:
+                            texts.append(str(serial(c.value)))
                     blocks.append({"locator": f"{sheet.title}!{row_index}", "type": "sheet-row", "cells": cells,
-                                   "text": " | ".join("（空）" if c.value is None else str(serial(c.value)) for c in shown)})
+                                   "text": " | ".join(texts)})
         finally:
             wb.close()
             cached.close()
     elif suffix in (".csv", ".tsv"):
         for index, row in enumerate(csv.reader(io.StringIO(decode_text(file), newline=""), delimiter="\t" if suffix == ".tsv" else ","), 1):
-            blocks.append({"locator": f"row/{index}", "type": "row", "values": row, "text": " | ".join(value if value.strip() else "（空）" for value in row)})
+            blocks.append({"locator": f"row/{index}", "type": "row", "values": row, "text": " | ".join(value for value in row)})
     elif suffix == ".pdf":
-        for index, page in enumerate(PdfReader(file).pages, 1):
-            text = page.extract_text()
-            if not text or not text.strip():
-                raise ValueError(f"{file} page {index} has no extractable text. Use OCR.")
-            blocks.append({"locator": f"page/{index}", "type": "page", "text": text})
+        with open(file, "rb") as stream:
+            for index, page in enumerate(PdfReader(stream).pages, 1):
+                try:
+                    text = page.extract_text()
+                except Exception:
+                    text = ""
+                if not text or not text.strip():
+                    # A blank cover page is skipped with a warning instead of failing the whole document.
+                    if warnings is not None:
+                        warnings.append(f"{file.name} page {index} has no extractable text; skipped.")
+                    continue
+                blocks.append({"locator": f"page/{index}", "type": "page", "text": text})
     elif suffix == ".pptx":
         with zipfile.ZipFile(file) as zf:
             slides = sorted(
@@ -136,7 +167,8 @@ def read(file, terms=None, offset=0, char_offset=0, max_chars=8000):
     longer than the budget comes in fragments (next_char_offset)."""
     if file.is_symlink() or not file.is_file():
         raise ValueError(f"{file.name} is not a readable regular file")
-    matches = [block for block in extract(file)
+    warnings = []
+    matches = [block for block in extract(file, warnings)
                if not terms or all(term.casefold() in block["text"].casefold() for term in terms)]
     if not 0 <= offset <= len(matches) or char_offset < 0 or not 1000 <= max_chars <= 50000:
         raise ValueError("Invalid pagination offset or character budget")
@@ -158,7 +190,10 @@ def read(file, terms=None, offset=0, char_offset=0, max_chars=8000):
         used += len(encoded) - char_offset
         char_offset = 0
         position += 1
-    return page(file, matches, offset, position if position < len(matches) else None, 0, selected)
+    result = page(file, matches, offset, position if position < len(matches) else None, 0, selected)
+    if warnings:
+        result["warnings"] = warnings
+    return result
 
 
 def page(file, matches, offset, next_offset, next_char_offset, blocks):

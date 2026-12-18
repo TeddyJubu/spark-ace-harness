@@ -2,6 +2,9 @@ import fs from 'node:fs/promises'
 import path from 'node:path'
 
 const ordinaryDotfiles = new Set(['.gitignore', '.gitattributes', '.editorconfig'])
+// Harness records live in .sparkaceharness/ and are the tool's own files; macOS writes .DS_Store.
+const HARNESS_DIR = '.sparkaceharness'
+const IGNORED_DOTFILES = new Set(['.DS_Store'])
 export function sensitiveToolCall(name, input) {
   if (!['bash', 'shell'].includes(name) || typeof input?.command !== 'string') return false
   const command = input.command
@@ -10,8 +13,12 @@ export function sensitiveToolCall(name, input) {
 const sensitiveName = /(?:secret|credential|password|token|private.?key|id_rsa|id_ed25519)|\.(?:pem|key|p12|pfx|keystore)$/i
 const sensitive = (value, allowProjectDotfile = false) => {
   const parts = value.split(/[\\/]/)
-  return parts.some((segment, index) => sensitiveName.test(segment) || segment.startsWith('.') &&
-    !(allowProjectDotfile && index === parts.length - 1 && ordinaryDotfiles.has(segment)))
+  return parts.some((segment, index) => {
+    if (IGNORED_DOTFILES.has(segment)) return false
+    if (segment === HARNESS_DIR) return false
+    return sensitiveName.test(segment) || segment.startsWith('.') &&
+      !(allowProjectDotfile && index === parts.length - 1 && ordinaryDotfiles.has(segment))
+  })
 }
 const within = (root, target, allowProjectDotfile) => {
   const relative = path.relative(root, target)
@@ -19,7 +26,7 @@ const within = (root, target, allowProjectDotfile) => {
 }
 
 // Check both the requested path and symlink-resolved ancestors (also for new files).
-async function ordinaryPath(workspace, filename, { directory = false, create = false, either = false, allowProjectDotfile = false } = {}) {
+async function ordinaryPath(workspace, filename, { directory = false, create = false, either = false, allowProjectDotfile = false, missing = false } = {}) {
   if (typeof filename !== 'string' || !filename || /[\0\r\n\u00a0\u2000-\u200b\u202f\u205f\u3000]/.test(filename) || /^[@~]/.test(filename)) return false
   const lexicalRoot = path.resolve(workspace), root = await fs.realpath(workspace)
   const target = path.resolve(lexicalRoot, filename)
@@ -37,6 +44,11 @@ async function ordinaryPath(workspace, filename, { directory = false, create = f
       if (projectDotfile && (!stat.isFile() || stat.nlink > 1)) return false
       return either ? stat.isFile() || stat.isDirectory() : directory ? stat.isDirectory() : stat.isFile()
     } catch (error) {
+      // Reading a missing ordinary workspace path needs no confirmation: the tool reports ENOENT itself.
+      if (missing && !create && error.code === 'ENOENT') {
+        if (await fs.lstat(target).catch(() => null)) return false
+        return within(lexicalRoot, target, allowProjectDotfile) && !sensitive(path.relative(lexicalRoot, target))
+      }
       // A dangling symlink is not a missing path that we may create through.
       if (error.code !== 'ENOENT' || !create) return false
       try { await fs.lstat(ancestor); return false } catch (missing) { if (missing.code !== 'ENOENT') return false }
@@ -49,8 +61,9 @@ async function ordinaryPath(workspace, filename, { directory = false, create = f
 
 // Content searches must not silently read sensitive descendants or external links.
 async function ordinarySearch(workspace, filename, { namesOnly = false, excludesGit = false } = {}) {
-  if (!await ordinaryPath(workspace, filename, { either:true, allowProjectDotfile:!namesOnly })) return false
+  if (!await ordinaryPath(workspace, filename, { either:true, allowProjectDotfile:!namesOnly, missing:true })) return false
   const root = path.resolve(workspace), pending = [path.resolve(root, filename)]
+  if (!await fs.lstat(pending[0]).catch(() => null)) return true
   let count = 0
   while (pending.length) {
     if (++count > 5000) return false
@@ -141,6 +154,6 @@ export async function approveTool({ mode, name, input, workspace, permission, ex
       if (typeof input.pattern !== 'string' || input.pattern.split(/[\\/]/).some(segment => segment === '..') || path.isAbsolute(input.pattern)) return false
       return await ordinarySearch(workspace, filename, { namesOnly:true })
     }
-    return await ordinaryPath(workspace, filename, { directory:browsing, create:tool === 'write' || tool === 'edit', allowProjectDotfile:tool === 'read' })
+    return await ordinaryPath(workspace, filename, { directory:browsing, create:tool === 'write' || tool === 'edit', allowProjectDotfile:tool === 'read', missing: tool === 'read' || browsing })
   } catch { return false }
 }

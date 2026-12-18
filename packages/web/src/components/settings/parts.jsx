@@ -2,8 +2,8 @@ import { useState } from 'react'
 import clsx from 'clsx'
 import { Icon } from '../../ui/Icon.jsx'
 import { Menu, MenuItem } from '../../ui/primitives.jsx'
-import pref from '../../ui/PreferenceRow.module.css'
-import models from '../../ui/ModelsSection.module.css'
+import pref from '../../ui/slim.module.css'
+import models from '../../ui/slim.module.css'
 
 /** A settings section: title, one-line introduction, content. */
 export function Section({ title, intro, actions, children }) {

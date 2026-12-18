@@ -1,39 +1,39 @@
-/* Base variables referenced by the token sheets and component CSS but defined
- * upstream (deepsuite theme/global.css) — supplied here so the composite
- * --dsw-font-* variables resolve and motion rides the upstream curve. Code
- * font stack deliberately omits a bare `monospace` tail (Windows CJK falls
- * back to SimSun otherwise). */
+/* Minimal theme variables and base styles for the slim web UI. */
 :root {
-  --dsh-font-family-text-default: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC',
-    'Hiragino Sans GB', 'Microsoft YaHei', 'Helvetica Neue', Helvetica, Arial, sans-serif;
-  --dsw-font-family: var(--dsh-font-family-text-default);
-  --dsw-font-family-brand: 'Montserrat', var(--dsh-font-family-text-default);
-  --dsh-font-family-code-default: 'SF Mono', 'JetBrains Mono', 'Fira Code', Consolas,
-    'Liberation Mono', Menlo, Courier, 'PingFang SC', 'Microsoft YaHei';
-  --ds-font-family-code: var(--dsh-font-family-code-default);
-  --ds-ease-in-out: cubic-bezier(0.4, 0, 0.2, 1);
-  --ds-transition-duration: 0.2s;
-  --ds-transition-duration-fast: 0.1s;
-  --ds-transition-duration-slow: 0.3s;
-  --dsw-radius-xs: 4px;
-  --dsw-radius-sm: 8px;
-  --dsw-radius-md: 12px;
-  --dsw-radius-lg: 16px;
-  --dsw-radius-xl: 20px;
-  --dsw-radius-panel: 28px;
+  --dsw-alias-bg-base: #ffffff;
+  --dsw-alias-bg-layer-1: #ffffff;
+  --dsw-alias-bg-layer-2: #f3f4f6;
+  --dsw-alias-bg-hover: rgba(17, 24, 39, .06);
+  --dsw-alias-label-primary: #111827;
+  --dsw-alias-label-secondary: #4b5563;
+  --dsw-alias-label-tertiary: #9ca3af;
+  --dsw-alias-border-l2: #e5e7eb;
+  --dsw-alias-brand-primary: #4f46e5;
+  --dsw-alias-state-warn-tertiary: #fef3c7;
+  --dsw-alias-state-warn-label: #92400e;
+  --shiki-background: #f6f8fa;
+  --shiki-foreground: #24292f;
+  --dsh-hairline-width: 1px;
 }
-
-/* User font lists (--dsh-font-family-text/-code, written on body by the theme
- * boot script and ThemePresenter) lead the built-in stacks. An unset list
- * falls back to the built-in stack itself; the repeated families are inert. */
-body {
-  --dsw-font-family: var(--dsh-font-family-text, var(--dsh-font-family-text-default)), var(--dsh-font-family-text-default);
-  --ds-font-family-code: var(--dsh-font-family-code, var(--dsh-font-family-code-default)), var(--dsh-font-family-code-default);
-  --dsw-alias-settings-card-fill: var(--dsw-alias-bg-layer-2);
-  --dsw-alias-settings-card-stroke: var(--dsw-alias-border-l4);
+body[data-ds-dark-theme] {
+  --dsw-alias-bg-base: #111318;
+  --dsw-alias-bg-layer-1: #171a21;
+  --dsw-alias-bg-layer-2: #1f2430;
+  --dsw-alias-bg-hover: rgba(255, 255, 255, .07);
+  --dsw-alias-label-primary: #e5e7eb;
+  --dsw-alias-label-secondary: #9ca3af;
+  --dsw-alias-label-tertiary: #6b7280;
+  --dsw-alias-border-l2: #2a2f3a;
+  --dsw-alias-brand-primary: #818cf8;
+  --dsw-alias-state-warn-tertiary: #3b2f10;
+  --dsw-alias-state-warn-label: #fbbf24;
+  --shiki-background: #161b22;
+  --shiki-foreground: #c9d1d9;
 }
-
-[data-dsh-automatic-focus]:focus,
-[data-dsh-automatic-focus]:focus:focus-visible {
-  outline: none;
-}
+* { box-sizing: border-box; }
+html, body, #root { height: 100%; margin: 0; }
+body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; font-size: 14px; line-height: 1.5; background: var(--dsw-alias-bg-base); color: var(--dsw-alias-label-primary); }
+button, input, textarea, select { font-family: inherit; }
+a { color: var(--dsw-alias-brand-primary); }
+pre, code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+::selection { background: rgba(79, 70, 229, .2); }

@@ -2,9 +2,9 @@ import { useTranslation } from '../../i18n.js'
 import { useEffect } from 'react'
 import { createPortal } from 'react-dom'
 import clsx from 'clsx'
-import menuCss from '../../ui/Menu.module.css'
-import surfaceCss from '../../ui/MenuSurface.module.css'
-import css from './composer.module.css'
+import menuCss from '../../ui/slim.module.css'
+import surfaceCss from '../../ui/slim.module.css'
+import css from '../../ui/slim.module.css'
 
 /** Commands a message can start with: prompt templates (`/name`) and enabled skills (`/skill:id`). */
 export function slashCommands({ text, templates, skills, language }) {

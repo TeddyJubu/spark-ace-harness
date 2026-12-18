@@ -1,7 +1,7 @@
 import { useTranslation } from '../../i18n.js'
 import clsx from 'clsx'
 import { Icon } from '../../ui/Icon.jsx'
-import css from './extensions.module.css'
+import css from '../../ui/slim.module.css'
 
 /** One titled group of rows, with an item count and optional actions on the right. */
 export function Group({ label, count, actions, children }) {

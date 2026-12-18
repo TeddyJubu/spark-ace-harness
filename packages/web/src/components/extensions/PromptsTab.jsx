@@ -5,7 +5,7 @@ import { Button } from '../../ui/primitives.jsx'
 import { Field, MoreActions, inputClass } from '../forms.jsx'
 import { Icon } from '../../ui/Icon.jsx'
 import { DetailHead, Empty, Group, ItemRow, List } from './parts.jsx'
-import css from './extensions.module.css'
+import css from '../../ui/slim.module.css'
 
 export const INSTRUCTIONS = '+instructions', NEW_TEMPLATE = '+new'
 

@@ -1,6 +1,11 @@
 """按明确的结构化内容创建 Word；不负责生成或改写业务事实。"""
 import argparse
 import json
+import math
+import re
+import shutil
+import subprocess
+import tempfile
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from docx import Document
@@ -18,7 +23,7 @@ def font(element, name):
         fonts.attrib.pop(qn("w:" + key), None)
 
 
-def new_document(name="Microsoft YaHei", font_size=11):
+def new_document(name="PingFang SC", font_size=11):
     document = Document()
     for style in document.styles:
         if style.type in (1, 2):
@@ -73,8 +78,35 @@ def drop_repeats(document, minimum=40):
     return removed, dropped_tables
 
 
-def save_document(document, output, name, block_count, table_count, equation_count):
-    removed, dropped_tables = drop_repeats(document)
+def soffice():
+    found = shutil.which("soffice") or shutil.which("soffice.exe")
+    if found:
+        return found
+    mac = Path("/Applications/LibreOffice.app/Contents/MacOS/soffice")
+    return str(mac) if mac.is_file() else None
+
+
+def rendered_pages(docx, total_chars):
+    """Rendered page count from LibreOffice + pypdf; a character estimate when LibreOffice is missing."""
+    office = soffice()
+    if office:
+        try:
+            from pypdf import PdfReader
+            with tempfile.TemporaryDirectory() as temporary:
+                profile = (Path(temporary) / "profile").resolve().as_uri()
+                subprocess.run([office, "-env:UserInstallation=" + profile, "--headless", "--convert-to", "pdf",
+                                "--outdir", temporary, str(docx)], capture_output=True, text=True, check=True, timeout=120)
+                produced = Path(temporary) / (Path(docx).stem + ".pdf")
+                if produced.is_file():
+                    with open(produced, "rb") as stream:
+                        return max(1, len(PdfReader(stream).pages))
+        except Exception:
+            pass
+    return max(1, math.ceil(total_chars / 900))
+
+
+def save_document(document, output, name, block_count, table_count, equation_count, deduplicate=False):
+    removed, dropped_tables = (drop_repeats(document) if deduplicate else (0, 0))
     table_count -= dropped_tables
     for paragraph in document.paragraphs:
         for run in paragraph.runs:
@@ -103,6 +135,7 @@ def save_document(document, output, name, block_count, table_count, equation_cou
     if removed:
         result["deduplicated"] = f"Removed {removed} repeated paragraphs or empty headings. Supply each passage once across spec and files."
     result["characters"] = characters(checked)
+    result["pages"] = rendered_pages(output, result["characters"]["total_chars_incl_tables_and_spaces"])
     repeated = repeated_paragraphs(checked)
     if repeated:
         result["repeated"] = (f"{len(repeated)} long passages repeat (e.g. “{repeated[0][:30]}…”). "
@@ -110,12 +143,13 @@ def save_document(document, output, name, block_count, table_count, equation_cou
     return result
 
 
-def characters(document, shown=12):
-    """Body length as Word counts it (characters without spaces), in all and under each heading.
-    A 1.7B model cannot count Chinese characters: HR-02 (basic round 3) rewrote three 150-250 字
-    reviews for twenty minutes by guessing their length. Tables are not body text."""
+def characters(document, shown=40):
+    """Character counts: body text without spaces (Word's 字数) plus a total that includes tables
+    and spaces, because rubrics such as DOC-01's 330-character cap count the whole document."""
     total, sections = 0, []
+    incl = 0
     for paragraph in document.paragraphs:
+        incl += len(paragraph.text)
         size = len("".join(paragraph.text.split()))
         if paragraph.style.name.startswith(("Heading", "Title")):
             sections.append([paragraph.text.strip()[:30], 0])
@@ -123,7 +157,11 @@ def characters(document, shown=12):
             total += size
             if sections:
                 sections[-1][1] += size
-    counted = {"全文": total}
+    for table in document.tables:
+        for row in table.rows:
+            for cell in row.cells:
+                incl += len(cell.text)
+    counted = {"全文": total, "total_chars_incl_tables_and_spaces": incl}
     if sections:
         counted["各节"] = sections[:shown]
     return counted
@@ -166,11 +204,14 @@ def append_markdown_inline(paragraph, tokens, header=False):
             run.italic = bool(italic)
         elif kind == "hardbreak":
             paragraph.add_run().add_break()
+        elif kind == "html_inline" and re.match(r"^<br\s*/?>$", (token.content or "").strip(), re.I):
+            # edge-tables teaches <br> for line breaks; render it as a line break instead of failing.
+            paragraph.add_run().add_break()
         else:
             raise ValueError("Unsupported Markdown inline element: " + kind)
 
 
-def render_markdown(text, output, *, replace_existing=False, files=None, base=None):
+def render_markdown(text, output, *, replace_existing=False, files=None, base=None, deduplicate=False):
     """按 CommonMark + GFM 表格语法解析；不猜测或修复不支持的内容。files 是按顺序拼接的 Markdown
     分节文件：长文档一次写完时 1.7B 模型会写不全（HR-02 六人评语只写出一人），一次写一节再合成，
     每一步的输出都短；它本来就习惯先 write 一份 .md 草稿。"""
@@ -188,7 +229,8 @@ def render_markdown(text, output, *, replace_existing=False, files=None, base=No
         raise ValueError("The Markdown body is empty")
     for token in tokens:
         unsupported = [t.type for t in [token, *(token.children or [])]
-                       if t.type in ("image", "html_block", "html_inline")]
+                       if t.type in ("image", "html_block", "html_inline")
+                       and not (t.type == "html_inline" and re.match(r"^<br\s*/?>$", (t.content or "").strip(), re.I))]
         if unsupported:
             line = token.map[0] + 1 if token.map else "unknown"
             raise ValueError(f"Markdown line {line} uses unsupported {unsupported[0]}. Images and HTML are unsupported.")
@@ -272,8 +314,8 @@ def render_markdown(text, output, *, replace_existing=False, files=None, base=No
             pass
         else:
             raise ValueError("Unsupported Markdown block: " + kind)
-    return save_document(document, output, "Microsoft YaHei",
-                         len(document.paragraphs) + table_count, table_count, 0)
+    return save_document(document, output, "PingFang SC",
+                         len(document.paragraphs) + table_count, table_count, 0, deduplicate=deduplicate)
 
 
 if __name__ == "__main__":

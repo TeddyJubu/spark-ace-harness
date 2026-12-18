@@ -4,8 +4,8 @@ import clsx from 'clsx'
 import { useStore } from '../../store.js'
 import { Icon } from '../../ui/Icon.jsx'
 import { Button, StateDot } from '../../ui/primitives.jsx'
-import approval from '../../ui/ApprovalPanel.module.css'
-import css from '../../ui/QuestionComposer.module.css'
+import approval from '../../ui/slim.module.css'
+import css from '../../ui/slim.module.css'
 
 /** deepseek-harness ApprovalCard: waiting strip, what the tool wants to do, reject / allow. */
 export function ApprovalPanel({ interaction }) {

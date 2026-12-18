@@ -5,6 +5,7 @@ description: "Delete, move, or rename files. Use direct commands for explicitly 
 version: 4.0.0
 metadata:
   sparkaceharness-executor: operations.json
+  sparkaceharness-route-inputs: ".jpg .jpeg .png .webp .gif .bmp .heic .tif .tiff"
   sparkaceharness-route-words: "清理 删除 命名 改名 更名 重命名 名称 归档 整理文件 缓存 临时文件 目录整理"
   sparkaceharness-route-english-words: "cleanup clean delete rename renaming archive organize organise cache temporary"
 ---
@@ -43,3 +44,7 @@ FROM <register>
 - Cite the user's rule or register in reason.
 - Deletion is permanent. Restrict the plan to the requested files.
 - If apply fails, follow its diagnostic and create a fresh plan when asked. Do not replay a failed plan unchanged.
+
+## Renaming files in place
+
+For renames inside the same folder, use action `rename` with the `name` column (the new file name). The parent folder is preserved automatically. Use `target` only when the user explicitly asked to move the file into another folder.

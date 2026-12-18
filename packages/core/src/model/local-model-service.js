@@ -4,6 +4,7 @@ import os from 'node:os'
 import { inferenceLayouts, localModelSettings } from './local-model.js'
 import { verifyModelFile, downloadModelFile, findReusableModelFile, importModelFile } from './model-files.js'
 import { LocalModelGateway } from './local-gateway.js'
+import { createMemoryPressureGuard } from './memory-pressure.js'
 
 // Lines such as "  MTL0: Apple M4 Pro (38338 MiB, 38338 MiB free)" or "  CUDA0: NVIDIA ... (8191 MiB, 7300 MiB free)".
 export function parseDevices(text) {
@@ -22,16 +23,19 @@ export function parseDevices(text) {
 // llama-server then fits as many layers as the device's free memory holds. Without one, the CPU.
 // Threads are llama-server's own choice. The context is the full window when this machine's memory,
 // less 4 GiB for the system and SparkACEHarness, holds the model at that window (catalog `memoryMiB`); otherwise
-// the largest power of two that fits there, at least 128K. The output limit is half the context.
-// An idle model is unloaded after ten minutes, so a laptop gets its memory back between tasks.
-const FULL_CONTEXT = 262144, MIN_CONTEXT = 131072, RESERVED_MIB = 4096, IDLE_SECONDS = 600
+// the largest power of two that fits there, at least 8K. The default window is 32K (peak context
+// across the 60-run baseline was 22K tokens; 262K allocated 3.6 GiB of mostly empty KV cache) and the
+// output limit is half of it. An idle model is unloaded after ten minutes.
+const DEFAULT_CONTEXT = 32768, MIN_CONTEXT = 8192, RESERVED_MIB = 4096, IDLE_SECONDS = 600
+// Spark-X2.6 official sampling defaults (temperature / top_p / top_k / presence_penalty).
+export const LOCAL_SAMPLING = Object.freeze({ temperature: 0.6, topP: 0.95, topK: 20, presencePenalty: 1.5 })
 export function recommend(devices, model, totalMiB) {
   const accelerators = devices.filter(device => !/^(BLAS|CPU)/i.test(device.id))
   const best = accelerators.length ? accelerators.reduce((chosen, device) => (device.dedicatedMiB ?? 0) > (chosen.dedicatedMiB ?? 0) ? device : chosen) : null
-  const budget = totalMiB - RESERVED_MIB, weights = model.files[0].size / 1024 ** 2, perToken = (model.memoryMiB - weights) / FULL_CONTEXT
-  let contextWindow = FULL_CONTEXT
+  const budget = totalMiB - RESERVED_MIB, weights = model.files[0].size / 1024 ** 2, perToken = (model.memoryMiB - weights) / 32768
+  let contextWindow = DEFAULT_CONTEXT
   while (contextWindow > MIN_CONTEXT && weights + perToken * contextWindow > budget) contextWindow /= 2
-  return { device: best ? best.id : 'none', gpuLayers: best ? 'auto' : 0, threads: 'auto', contextWindow, outputTokenLimit: contextWindow / 2, idleSeconds: IDLE_SECONDS }
+  return { device: best ? best.id : 'none', gpuLayers: best ? 'auto' : 0, threads: 'auto', contextWindow, outputTokenLimit: Math.min(16384, contextWindow / 2), idleSeconds: IDLE_SECONDS }
 }
 // Adds what the OS reports about each adapter (dedicated memory), matched by name.
 export function withAdapters(devices, adapters) {
@@ -49,11 +53,17 @@ export function withAdapters(devices, adapters) {
 export class LocalModelService {
   constructor({ root, storage = null, catalog, runtime, settings, fetchImpl = fetch, home = os.homedir(), env = process.env, graphicsAdapters = () => [], onChange = () => {} }) {
     Object.assign(this, { root, storage, catalog, runtime, store: settings, fetchImpl, home, env, graphicsAdapters, onChange })
-    this.settings = {}; this.downloads = new Map(); this.errors = new Map(); this.tail = Promise.resolve(); this.closed = false; this.active = 0
+    this.settings = {}; this.downloads = new Map(); this.errors = new Map(); this.queue = []; this.busy = false; this.idle = []; this.closed = false; this.active = 0
     this.draftJobs = new Map(); this.draftChecks = new Map(); this.draftErrors = new Map()
     this.kvModes = new Map()
     this.controller = new AbortController()
     this.gateway = new LocalModelGateway({ acquire: (id, signal) => this.acquire(id, signal), fetchImpl })
+    this.pressure = createMemoryPressureGuard({ onPressure: (level, freeMiB) => {
+      if (this.closed) return
+      console.warn(`[local-model] memory pressure ${level}: ${Math.round(freeMiB)} MiB available`)
+      // Critical pressure: shed the idle local model rather than let the machine swap.
+      if (level === 'critical' && this.active === 0 && this.runtime.current && !this.mutating) void this.runtime.stop().catch(() => {})
+    } })
   }
   model(id) { const model = this.catalog.models.find(model => model.id === id); if (!model) throw new Error('模型不在本地目录中：' + id); return model }
   filename(model) { return path.join(this.storage?.directory ?? path.join(this.root, 'models'), model.id, model.files[0].name) }
@@ -63,12 +73,13 @@ export class LocalModelService {
     for (const [id, settings] of Object.entries(this.settings)) { this.model(id); localModelSettings(settings) }
     await this.runtime.reclaim()
     await this.gateway.start()
+    this.pressure.start()
   }
   /** The OpenAI-compatible endpoint of an enabled model, as the harness profile uses it. */
   endpoint(id) {
     const settings = this.settings[id]
     if (!settings) throw new Error(`本地模型 ${id} 尚未启用，请先下载并启用`)
-    return { modelId: id, modelName: this.model(id).name, baseUrl: this.gateway.endpoint.baseURL, providerKey: this.gateway.endpoint.token, contextWindow: settings.contextWindow, outputTokenLimit: settings.outputTokenLimit }
+    return { modelId: id, modelName: this.model(id).name, baseUrl: this.gateway.endpoint.baseURL, providerKey: this.gateway.endpoint.token, contextWindow: settings.contextWindow, outputTokenLimit: settings.outputTokenLimit, sampling: LOCAL_SAMPLING }
   }
   async state() {
     const models = await Promise.all(this.catalog.models.map(async model => {
@@ -282,14 +293,33 @@ export class LocalModelService {
     this.kvModes.delete(id); this.errors.delete(id); this.draftChecks.delete(id); this.draftErrors.delete(id); this.onChange()
     return this.state()
   }) }
+  /** Waits for the single model slot; an aborted waiter leaves the queue at once instead of pinning its closure. */
+  async lock(signal) {
+    if (this.busy) {
+      await new Promise((resolve, reject) => {
+        const waiter = { resolve: null }
+        const onAbort = () => { const index = this.queue.indexOf(waiter); if (index >= 0) this.queue.splice(index, 1); reject(signal.reason ?? new Error('本地模型请求已取消')) }
+        waiter.resolve = () => { signal?.removeEventListener('abort', onAbort); resolve() }
+        if (signal?.aborted) return onAbort()
+        signal?.addEventListener('abort', onAbort, { once: true })
+        this.queue.push(waiter)
+      })
+    }
+    this.busy = true
+    let released = false
+    return () => {
+      if (released) return
+      released = true
+      const next = this.queue.shift()
+      if (next) next.resolve()
+      else { this.busy = false; for (const wake of this.idle.splice(0)) wake() }
+    }
+  }
   async acquire(id, signal) {
     if (this.closed || this.mutating) throw new Error('本地模型服务已停止或正在修改配置')
-    const previous = this.tail
-    let releaseQueue
-    this.tail = new Promise(resolve => { releaseQueue = resolve })
-    await previous
+    const releaseLock = await this.lock(signal)
     let released = false
-    const release = () => { if (!released) { released = true; this.active -= 1; releaseQueue() } }
+    const release = () => { if (!released) { released = true; this.active -= 1; releaseLock() } }
     this.active += 1
     try {
       const combined = AbortSignal.any([signal || new AbortController().signal, this.controller.signal])
@@ -376,10 +406,10 @@ export class LocalModelService {
   }
   stop() { return this.mutate(async () => { await this.runtime.stop(); return this.state() }) }
   async close() {
-    this.closed = true; this.controller.abort()
+    this.closed = true; this.controller.abort(); this.pressure.stop()
     for (const job of this.downloads.values()) job.controller.abort()
     await this.gateway.stop()
-    await this.tail
+    if (this.busy || this.queue.length) await new Promise(resolve => this.idle.push(resolve))
     await Promise.all([...this.downloads.values()].map(job => job.promise))
     await Promise.all([...this.draftJobs.values()].map(job => job.promise))
     await this.runtime.stop()

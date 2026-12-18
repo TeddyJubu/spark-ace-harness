@@ -14,27 +14,6 @@
       "cpuVariants": false,
       "asset": "sparkaceharness-runtime-darwin-arm64.tar.gz",
       "sha256": "e8fbb55ba35713266a5090600025a7f6857b2ce884d61e4c1183a344b6fc2eb2"
-    },
-    "win32-x64": {
-      "backends": [
-        "cpu",
-        "vulkan"
-      ],
-      "cpuVariants": true,
-      "repository": "https://github.com/hxmmxh/llama.cpp.git",
-      "commit": "f0a99aabf082d42a7eb5cb3a605e8909a60cb547",
-      "legacyCommit": "26125ae68921f80e3ff241a568b974b9e3bdebb9",
-      "baseCommit": "d17ffbbfb7768d9c7c4d8ba3d6aecf67eee6929e",
-      "patch": "0001-Select-Vulkan-token32-V8-by-adapter-capabilities.patch",
-      "sourceArchive": {
-        "repository": "XHToken/spark-ace-harness",
-        "tag": "llama-win32-x64-f0a99aa",
-        "asset": "llama-win32-x64-f0a99aabf082d42a7eb5cb3a605e8909a60cb547.tar.gz",
-        "sha256": "b62e8ed48c8cc5817bbafafb9f77b6d65624bfe60d4891abcf1e20dce900eac5"
-      },
-      "quantizer": true,
-      "asset": "sparkaceharness-runtime-win32-x64.zip",
-      "sha256": "ffee0456cdedf496a567ec07362069dc31032588b11d207207915b26d38159cf"
     }
   }
 }

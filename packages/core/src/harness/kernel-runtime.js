@@ -4,8 +4,9 @@ import { fileURLToPath } from 'node:url'
 import { childEnvironment } from './process.js'
 
 // The kernel CLI this package depends on (pinned to KERNEL_VERSION and patched for compact RPC events).
+// The unbundled dist/cli.js runs the same code without the 1.2 MB minified bundle chunk.
 export function bundledKernel() {
-  return fileURLToPath(new URL('./bundle/cli.js', import.meta.resolve('@earendil-works/pi-coding-agent')))
+  return fileURLToPath(new URL('./cli.js', import.meta.resolve('@earendil-works/pi-coding-agent')))
 }
 
 /**

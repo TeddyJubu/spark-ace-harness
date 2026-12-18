@@ -32,17 +32,18 @@ export function descendants(listing, root) {
 const WINDOWS_PROCESSES = 'Get-CimInstance Win32_Process | ForEach-Object { "$($_.ProcessId) $($_.ParentProcessId) $([math]::Floor($_.WorkingSetSize / 1024))" }'
 export const listProcesses = (platform = process.platform) => platform === 'win32'
   ? done => execFile('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', WINDOWS_PROCESSES], { windowsHide: true }, done)
-  : done => execFile('ps', ['-A', '-o', 'pid=,ppid=,rss='], done)
+  : done => execFile('ps', ['-A', '-o', 'pid=,ppid=,rss='], { timeout: 5000 }, done)
 
 export function watchMemory({ limitMb = MEMORY_LIMIT_MB, root = process.pid, every = MEMORY_CHECK_MS, list = listProcesses() } = {}) {
   const stopped = []
-  let checking = false
+  let checking = false, closed = false
   const timer = setInterval(() => {
-    if (checking) return
+    if (checking || closed) return
     checking = true
     const check = (error, stdout) => {
       checking = false
-      if (error) return
+      // A late ps callback after stop() must never signal a recycled PID.
+      if (error || closed) return
       for (const { pid, rss } of descendants(stdout, root)) if (rss > limitMb * 1024) {
         try { process.kill(pid, 'SIGKILL'); stopped.push(Math.round(rss / 1024)) } catch { /* already gone */ }
       }
@@ -52,7 +53,7 @@ export function watchMemory({ limitMb = MEMORY_LIMIT_MB, root = process.pid, eve
     try { list(check) } catch (error) { check(error) }
   }, every)
   timer.unref?.()
-  return { stopped, stop: () => clearInterval(timer) }
+  return { stopped, stop: () => { closed = true; clearInterval(timer) } }
 }
 
 const size = mb => mb >= 1024 ? `${Math.round(mb / 1024)} GB` : `${mb} MB`

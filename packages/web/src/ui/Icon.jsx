@@ -1,24 +1,52 @@
-import { ICON_ARTWORK, ICON_MEDIUM_STROKE, ICON_REGULAR_STROKE } from './icon-artwork.js'
-
-const STROKES = { regular: ICON_REGULAR_STROKE, medium: ICON_MEDIUM_STROKE }
-const parsed = new Map()
-
-function artwork(name, weight) {
-  const key = `${name}:${weight}`
-  if (!parsed.has(key)) {
-    const entry = ICON_ARTWORK[name]
-    if (!entry) throw new Error(`unknown icon: ${name}`)
-    const svg = entry.svg(STROKES[weight])
-    const open = /^<svg([^>]*)>/.exec(svg)
-    const attributes = Object.fromEntries([...open[1].matchAll(/([a-z-]+)="([^"]*)"/g)].filter(([, name]) => name !== 'xmlns').map(([, name, value]) => [name.replace(/-([a-z])/g, (_, c) => c.toUpperCase()), value]))
-    parsed.set(key, { size: entry.size, aspect: entry.aspect ?? [1, 1], attributes, inner: svg.slice(open[0].length, -'</svg>'.length) })
-  }
-  return parsed.get(key)
+// Minimal line-icon set for the slim web UI. Each glyph is one 24x24 stroke path; unknown names
+// fall back to a neutral dot so a new icon reference never breaks rendering.
+const PATHS = {
+  'chevron-down-outline': 'M6 9l6 6 6-6',
+  'chevron-up-outline': 'M6 15l6-6 6 6',
+  'chevron-left-outline': 'M15 6l-6 6 6 6',
+  'chevron-right-outline': 'M9 6l6 6-6 6',
+  'triangle-right-fill': 'M8 5v14l11-7z',
+  'close-outline': 'M6 6l12 12M18 6L6 18',
+  'close-fill': 'M6 6l12 12M18 6L6 18',
+  'plus-outline': 'M12 5v14M5 12h14',
+  'check-outline': 'M5 13l4 4L19 7',
+  'check-circle-outline': 'M12 3a9 9 0 100 18 9 9 0 000-18zM8 12l3 3 5-6',
+  'info-outline': 'M12 3a9 9 0 100 18 9 9 0 000-18zM12 11v5M12 8h.01',
+  'warning-outline': 'M12 4l9 16H3zM12 10v4M12 17h.01',
+  'warning-triangle-outline': 'M12 4l9 16H3zM12 10v4M12 17h.01',
+  'ellipsis-outline': 'M5 12h.01M12 12h.01M19 12h.01',
+  'search-outline': 'M11 4a7 7 0 100 14 7 7 0 000-14zM20 20l-4-4',
+  'refresh-outline': 'M20 12a8 8 0 11-2.3-5.7M20 4v5h-5',
+  'trash-outline': 'M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13',
+  'edit-outline': 'M4 20h4L19 9l-4-4L4 16zM14 6l4 4',
+  'download-outline': 'M12 4v11M7 11l5 5 5-5M4 20h16',
+  'upload-outline': 'M12 20V9M7 13l5-5 5 5M4 4h16',
+  'new-chat-outline': 'M4 5h16v11H9l-5 4zM8 10h8',
+  'panel-left-outline': 'M4 5h16v14H4zM9 5v14',
+  'folder-open-outline': 'M3 7h6l2 2h10l-2 9H4z',
+  'folder-close': 'M3 6h6l2 2h10v11H3z',
+  'project-add-outline': 'M3 6h6l2 2h10v11H3zM12 11v5M9.5 13.5h5',
+  'settings-outline': 'M12 9a3 3 0 100 6 3 3 0 000-6zM12 3v3M12 18v3M4 12H1M23 12h-3M5.6 5.6l2.1 2.1M16.3 16.3l2.1 2.1M18.4 5.6l-2.1 2.1M7.7 16.3l-2.1 2.1',
+  'sliders-two-outline': 'M4 7h10M18 7h2M4 17h4M12 17h8M16 5v4M10 15v4',
+  'plugin-pinwheel-outline': 'M12 3a9 9 0 109 9M12 12l6-6',
+  'api-outline': 'M8 7l-4 5 4 5M16 7l4 5-4 5M13 5l-2 14',
+  'globe-outline': 'M12 3a9 9 0 100 18 9 9 0 000-18zM3 12h18M12 3c3 3 3 15 0 18M12 3c-3 3-3 15 0 18',
+  'think-outline': 'M9 18h6M10 21h4M12 3a6 6 0 00-4 10.5c.6.5 1 1.3 1 2.5h6c0-1.2.4-2 1-2.5A6 6 0 0012 3z',
+  'deliver-doc': 'M6 3h9l4 4v14H6zM14 3v5h5M9 13h6M9 17h6',
+  'copied': 'M5 13l4 4L19 7',
+  'open': 'M14 4h6v6M20 4l-9 9M10 6H5v13h13v-5',
+  'shield-outline': 'M12 3l8 3v6c0 5-3.5 8-8 9-4.5-1-8-4-8-9V6z',
+  'action': 'M5 12h14M13 6l6 6-6 6',
+  'model': 'M4 7h16v10H4zM8 11h8',
+  'server': 'M4 5h16v6H4zM4 13h16v6H4zM7 8h.01M7 16h.01',
+  'skill': 'M12 3l2.5 5.5L20 10l-4 4 1 6-5-3-5 3 1-6-4-4 5.5-1.5z',
+  'section': 'M5 5h14M5 12h14M5 19h10',
+  'icon': 'M12 4a8 8 0 100 16 8 8 0 000-16z',
+  'item': 'M6 6h12v12H6z',
+  'expanded': 'M6 9l6 6 6-6',
 }
 
-/** One glyph of the product icon set; `size` is the rendered height. */
-export function Icon({ name, weight = 'regular', size, className }) {
-  const { size: base, aspect: [width, height], attributes, inner } = artwork(name, weight)
-  const rendered = size ?? base
-  return <svg {...attributes} width={(rendered * width) / height} height={rendered} className={className} aria-hidden="true" dangerouslySetInnerHTML={{ __html: inner }} />
+export function Icon({ name, size = 16, className }) {
+  const d = PATHS[name] || 'M12 8a4 4 0 100 8 4 4 0 000-8z'
+  return <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" className={className} aria-hidden="true"><path d={d} /></svg>
 }

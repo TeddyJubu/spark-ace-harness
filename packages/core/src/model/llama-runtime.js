@@ -4,6 +4,7 @@ import net from 'node:net'
 import { spawn, execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import { randomBytes, createHash } from 'node:crypto'
+import { createReadStream } from 'node:fs'
 import { setTimeout as delay } from 'node:timers/promises'
 import { childEnvironment } from '../harness/process.js'
 import os from 'node:os'
@@ -30,8 +31,11 @@ export class LlamaRuntime {
     if (!pinned || JSON.stringify(manifest.backends) !== JSON.stringify(pinned.backends)) throw new Error(`本地推理运行时的加速后端（${manifest.backends?.join('+')}）与固定配置不符，请重新安装 SparkACEHarness`)
     for (const item of manifest.files) {
       if (path.basename(item.name) !== item.name) throw new Error('推理运行时清单路径无效')
-      const bytes = await fs.readFile(path.join(this.directory, item.name))
-      if (bytes.length !== item.size || createHash('sha256').update(bytes).digest('hex') !== item.sha256) throw new Error('推理运行时完整性校验失败：' + item.name)
+      // Stream the digest instead of loading a multi-hundred-MB binary into memory.
+      const hash = createHash('sha256')
+      let size = 0
+      for await (const bytes of createReadStream(path.join(this.directory, item.name))) { hash.update(bytes); size += bytes.length }
+      if (size !== item.size || hash.digest('hex') !== item.sha256) throw new Error('推理运行时完整性校验失败：' + item.name)
     }
     this.quantizer = current && pinned.quantizer && ['llama-quantize.exe', 'dspark-q8-backbone-tensor-types.txt'].every(name => manifest.files.some(file => file.name === name))
     const name = process.platform === 'win32' ? 'llama-server.exe' : 'llama-server'
@@ -78,7 +82,7 @@ export class LlamaRuntime {
     const runtime = { modelId: model.id, baseURL: `http://127.0.0.1:${port}/v1`, token, child, status: 'loading', settings, logs: '', exited: false, layout, draft: Boolean(draft) }
     this.current = runtime
     runtime.completion = new Promise(resolve => {
-      child.once('error', error => { runtime.error = error; resolve() })
+      child.once('error', error => { runtime.error = error; runtime.exited = true; runtime.status = 'stopped'; resolve() })
       child.once('close', code => {
         runtime.exited = true; runtime.status = 'stopped'; runtime.exitCode = code
         // A llama-server that ended on its own (a crash, out of memory) leaves only "fetch failed" upstream:
@@ -114,11 +118,10 @@ export class LlamaRuntime {
     this.onChange()
     try {
       if (child.pid) await fs.writeFile(path.join(this.root, 'server.pid'), JSON.stringify({ pid: child.pid, executable }), { mode: 0o600 })
-      // Bound an unresponsive optimized startup without timing out inference or the default backend.
-      if (layout !== 'default') {
-        const deadline = AbortSignal.timeout(180_000)
-        signal = signal ? AbortSignal.any([signal, deadline]) : deadline
-      }
+      // Bound an unresponsive startup (60 s for the default backend, 180 s for optimized KV layouts)
+      // without timing out inference once the model is ready.
+      const deadline = AbortSignal.timeout(layout === 'default' ? 60_000 : 180_000)
+      signal = signal ? AbortSignal.any([signal, deadline]) : deadline
       while (true) {
         signal?.throwIfAborted()
         if (runtime.exited || runtime.error) throw new Error('本地模型启动失败：' + (runtime.error?.message || runtime.logs))
@@ -126,16 +129,19 @@ export class LlamaRuntime {
         try { response = await this.fetchImpl(`http://127.0.0.1:${port}/health`, { signal }) }
         catch (error) { if (error.cause?.code !== 'ECONNREFUSED') throw error }
         if (response?.ok) { await response.body?.cancel(); break }
-        if (response && response.status !== 503) throw new Error('本地模型健康检查失败：HTTP ' + response.status)
+        if (response && response.status !== 503) { await response.body?.cancel(); throw new Error('本地模型健康检查失败：HTTP ' + response.status) }
         await response?.body?.cancel()
         await delay(200, undefined, { signal })
       }
       // The window and slot count are checked against what the server loaded. The output cap (--n-predict)
       // is enforced server-wide but not reported: /props shows the per-request default (-1) instead.
       const response = await this.fetchImpl(`http://127.0.0.1:${port}/props`, { signal, headers: { Authorization: `Bearer ${token}` } })
-      if (!response.ok) throw new Error('无法核验本地模型窗口配置：HTTP ' + response.status)
+      if (!response.ok) { await response.body?.cancel(); throw new Error('无法核验本地模型窗口配置：HTTP ' + response.status) }
       const props = await response.json()
-      if (props.default_generation_settings?.n_ctx !== settings.contextWindow || props.total_slots !== 1) throw new Error(`llama-server 实际上下文窗口与设置不一致：${props.default_generation_settings?.n_ctx} / ${settings.contextWindow}`)
+      const loadedContext = props.default_generation_settings?.n_ctx
+      // --fit on may hand back a smaller fitted window; accept it when it still fits a 32K task.
+      const contextOk = loadedContext === settings.contextWindow || (loadedContext >= 32768 && loadedContext <= settings.contextWindow)
+      if (!contextOk || props.total_slots !== 1) throw new Error(`llama-server 实际上下文窗口与设置不一致：${loadedContext} / ${settings.contextWindow}`)
       runtime.device = [...kvDevices].join(',') || (settings.gpuLayers === 0 ? 'CPU' : settings.device)
       if (layout === 'token32' && !packed) {
         // llama-context can decline packed KV while successfully warming ordinary Q8.

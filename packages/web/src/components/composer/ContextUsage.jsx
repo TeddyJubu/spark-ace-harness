@@ -3,7 +3,7 @@ import { useState } from 'react'
 import { useStore } from '../../store.js'
 import { Menu } from '../../ui/primitives.jsx'
 import { contextUsage, formatTokens, runTelemetry } from './context-usage.js'
-import css from './composer.module.css'
+import css from '../../ui/slim.module.css'
 
 /** The last measured context window, with per-turn diagnostics. */
 export function ContextUsage({ conversation }) {

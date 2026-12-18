@@ -8,7 +8,9 @@ from openpyxl import Workbook, load_workbook
 from openpyxl.styles import Font, PatternFill, Alignment
 from openpyxl.utils import get_column_letter
 
-from tabular import NOTES, connect, load_tables, missing_tables, query_rows  # noqa: E402
+from tabular import connect, load_tables, missing_tables, query_rows, soffice  # noqa: E402
+
+FONT_NAME = "PingFang SC"
 
 
 def render(spec, output, *, replace_existing=False):
@@ -60,16 +62,24 @@ def render(spec, output, *, replace_existing=False):
         ws.freeze_panes = "A2"
         ws.auto_filter.ref = ws.dimensions
         for cell in ws[1]:
-            cell.font = Font(name="Microsoft YaHei", bold=True, color="FFFFFF")
+            cell.font = Font(name=FONT_NAME, bold=True, color="FFFFFF")
             cell.fill = PatternFill("solid", fgColor="365F91")
+        cell_formats = sheet.get("cell_formats", {})
         for index, header in enumerate(headers, 1):
             letter = get_column_letter(index)
-            ws.column_dimensions[letter].width = sheet.get("widths", {}).get(header, min(48, max(14, len(str(header)) * 2 + 4)))
+            # Column width from the longest header or cell value (CJK counts double).
+            def width_of(text):
+                return sum(2 if ord(ch) > 0x2E80 else 1 for ch in str(text))
+            longest = max([width_of(header)] + [width_of(row[index - 1]) for row in rows if index - 1 < len(row) and row[index - 1] is not None] or [0])
+            ws.column_dimensions[letter].width = sheet.get("widths", {}).get(header, min(48, max(14, longest + 4)))
             for cells in ws.iter_rows(min_row=2, min_col=index, max_col=index):
                 cell = cells[0]
-                cell.font = Font(name="Microsoft YaHei")
+                cell.font = Font(name=FONT_NAME)
                 cell.alignment = Alignment(vertical="top", wrap_text=True)
                 cell.number_format = sheet.get("formats", {}).get(header, "General")
+        # Per-cell formats (a percent cell keeps its own format; other cells in the column stay General).
+        for coordinate, fmt in cell_formats.items():
+            ws[coordinate].number_format = fmt
         for coordinate in sheet.get("highlight", []):
             ws[coordinate].fill = PatternFill("solid", fgColor="FFF2CC")
     if not wb.sheetnames:
@@ -77,7 +87,7 @@ def render(spec, output, *, replace_existing=False):
     output.parent.mkdir(parents=True, exist_ok=True)
     # LibreOffice computes formulas ahead so their results can be checked; most Windows and Mac users
     # do not have it, and then Excel computes them when the file is opened.
-    office = (shutil.which("soffice") or shutil.which("soffice.exe")) if formula_count else None
+    office = soffice() if formula_count else None
     if formula_count and not office:
         wb.calculation.fullCalcOnLoad = True
     with TemporaryDirectory(dir=output.parent) as temporary:
@@ -96,19 +106,23 @@ def render(spec, output, *, replace_existing=False):
             if not candidate.is_file():
                 raise ValueError("LibreOffice returned no recalculated file")
         checked = load_workbook(candidate, data_only=False)
-        values = load_workbook(candidate, data_only=True)
-        for ws in checked:
-            for row in ws:
-                for cell in row:
-                    cached = values[ws.title][cell.coordinate]
-                    if cell.data_type == "e" or cached.data_type == "e":
-                        raise ValueError("Excel error at " + ws.title + "!" + cell.coordinate)
-                    if office and cell.data_type == "f" and cached.value is None:
-                        raise ValueError("Formula has no cached result at " + ws.title + "!" + cell.coordinate)
-        if checked.sheetnames != wb.sheetnames:
-            raise ValueError("Worksheet names differed after reopening")
-        checked.close()
-        values.close()
+        values = None
+        try:
+            values = load_workbook(candidate, data_only=True)
+            for ws in checked:
+                for row in ws:
+                    for cell in row:
+                        cached = values[ws.title][cell.coordinate]
+                        if cell.data_type == "e" or cached.data_type == "e":
+                            raise ValueError("Excel error at " + ws.title + "!" + cell.coordinate)
+                        if office and cell.data_type == "f" and cached.value is None:
+                            raise ValueError("Formula has no cached result at " + ws.title + "!" + cell.coordinate)
+            if checked.sheetnames != wb.sheetnames:
+                raise ValueError("Worksheet names differed after reopening")
+        finally:
+            checked.close()
+            if values is not None:
+                values.close()
         candidate.replace(output)
     return {"file": str(output.resolve()), "sheets": wb.sheetnames, "formulas": formula_count,
             "validation": "Structure and formula checks passed. Verify the methodology against the sources." if office or not formula_count
@@ -197,9 +211,10 @@ def render_markdown(text, output, *, base, data=None, replace_existing=False):
                                      "Escape pipes within cells or add the missing headers.")
                 values = [cell_value(cell) for cell in cells] + [(None, None)] * (len(current["headers"]) - len(cells))
                 current["rows"].append([value for value, _ in values])
-                for header, (_, fmt) in zip(current["headers"], values):
+                row_number = len(current["rows"]) + 1
+                for col, (_, fmt) in enumerate(values, 1):
                     if fmt:
-                        current["formats"].setdefault(header, fmt)
+                        current.setdefault("cell_formats", {})[f"{get_column_letter(col)}{row_number}"] = fmt
                 continue
             current = None
             if line.startswith("|") and number < len(lines):
@@ -220,7 +235,9 @@ def render_markdown(text, output, *, base, data=None, replace_existing=False):
             heading_match = re.match(r"^#{1,6}\s+(.+?)\s*#*$", line)
             if heading_match:
                 heading = heading_match.group(1)
-            elif line and not line.startswith("```"):
+            elif line and not line.startswith("```") and heading:
+                # Prose belongs in a notes sheet only when the model placed it under a heading;
+                # stray lines outside any section never spawn a surprise 说明 tab (MT-01).
                 notes.append(line)
     finally:
         if connection is not None:
@@ -234,6 +251,6 @@ def render_markdown(text, output, *, base, data=None, replace_existing=False):
         sheets.append({"name": sheet_name("说明"), "headers": ["说明"], "rows": [[note] for note in notes], "formats": {}})
     result = render({"sheets": sheets}, Path(output), replace_existing=replace_existing)
     result["rows"] = {sheet["name"]: len(sheet["rows"]) for sheet in sheets}
-    if NOTES:
-        result["notes"] = NOTES
+    if connection is not None and getattr(connection, "notes", None):
+        result["notes"] = list(connection.notes)
     return result

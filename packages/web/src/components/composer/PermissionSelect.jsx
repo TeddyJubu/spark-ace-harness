@@ -4,7 +4,7 @@ import clsx from 'clsx'
 import { useStore } from '../../store.js'
 import { Icon } from '../../ui/Icon.jsx'
 import { Menu, MenuItem } from '../../ui/primitives.jsx'
-import css from '../../ui/PermissionSelect.module.css'
+import css from '../../ui/slim.module.css'
 
 const SHIELD = 'M6.59624 2.14853C7.50155 1.80917 8.49914 1.80919 9.40444 2.14859L14 4V7.11961C14 11.6089 10.5565 13.5975 8.00035 14.5779C5.44423 13.5975 2 11.6089 2 7.11961V4L6.59624 2.14853Z'
 

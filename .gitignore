@@ -4,10 +4,13 @@ node_modules/
 dist/
 *.log
 .DS_Store
-resources/local-model/runtime/
-resources/bin/
+resources/local-model/runtime
+resources/bin
 .env
 .env.*
 
 .impeccable/
 /demos/
+
+__pycache__/
+*.pyc

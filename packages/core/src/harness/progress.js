@@ -38,7 +38,7 @@ export function reportPartProgress(event, watchdog, { responseWindow = false } =
   // OpenCode can emit them right after a tool enters `running`.
   if ((['text', 'reasoning'].includes(part.type) && (!part.status || part.status === 'running') && part.text)
     || (part.type === 'tool' && (!part.status || part.status === 'pending') && part.input && part.input !== '{}')) {
-    if (responseWindow) watchdog.waitForResponse(); else reportStreamingProgress(watchdog)
+    if (responseWindow) (watchdog.reportStreaming ?? watchdog.waitForResponse).call(watchdog); else reportStreamingProgress(watchdog)
   }
 }
 
@@ -51,6 +51,6 @@ export function reportPartProgress(event, watchdog, { responseWindow = false } =
 export function reportKernelProgress(event, watchdog, { responseWindow = false } = {}) {
   const update = event.assistantMessageEvent
   if (event.type === 'message_update' && (!event.message || event.message.role === 'assistant') && ['text_delta', 'thinking_delta', 'toolcall_delta'].includes(update?.type) && typeof update.delta === 'string' && update.delta.length) {
-    if (responseWindow) watchdog.waitForResponse(); else reportStreamingProgress(watchdog)
+    if (responseWindow) (watchdog.reportStreaming ?? watchdog.waitForResponse).call(watchdog); else reportStreamingProgress(watchdog)
   }
 }

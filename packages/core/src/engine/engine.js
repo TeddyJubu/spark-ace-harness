@@ -184,14 +184,14 @@ export class SparkACEHarness {
     if (this.runs.has(conversationId)) throw new Error('这个对话正在执行，请等待完成或先停止')
     const conversation = await this.conversations.get(conversationId)
     const controller = new AbortController(), queue = new AsyncQueue(), runId = randomUUID()
-    const run = { controller, queue, steer: null, requests: new Map(), emit: null, conversation }
+    const run = { controller, queue, steer: null, requests: new Map(), emit: null, conversation, settled: false, done: null }
     this.runs.set(conversationId, run)
     let saved = 0, error = null
     const emit = event => {
       if (event.type === 'interaction.requested') run.requests.set(event.interaction.id, event.interaction)
       applyEvent(conversation, event)
       queue.push(event)
-      if (!/delta$/.test(event.type) || Date.now() - saved > SAVE_EVERY_MS) { saved = Date.now(); void this.conversations.save(conversation) }
+      if (!/delta$/.test(event.type) || Date.now() - saved > SAVE_EVERY_MS) { saved = Date.now(); void this.conversations.save(conversation).catch(() => {}) }
     }
     run.emit = emit
     const work = (async () => {
@@ -219,16 +219,21 @@ export class SparkACEHarness {
       signal.throwIfAborted()
       emit({ type: 'run.phase', phase: 'model', detail: '连接模型' })
       emit({ type: 'run.model', model: { id: endpoint.modelId, name: endpoint.modelName, contextWindow: endpoint.contextWindow } })
-      const gateway = await createEdgeModelGateway({ profile: { baseUrl: endpoint.baseUrl }, key: endpoint.providerKey, sampling: endpoint.sampling, signal,
+      // Local Spark-X2.6 models default to low thinking effort; cloud/custom models keep their own settings.
+      const gateway = await createEdgeModelGateway({ profile: { baseUrl: endpoint.baseUrl }, key: endpoint.providerKey, sampling: endpoint.sampling,
+        ...(this.current.model.source === 'local' ? { thinkingEffort: 'low' } : {}), signal,
         onRunaway: verdict => console.warn('[gateway] 截断失控输出：', verdict.kind) })
       let bridge
       try {
-        bridge = await openSkillBridge({ catalog, runtimeDirectory: this.resources.pythonRuntime, python: this.python.pythonExecutable, environment: { ...process.env, ...this.python.environment() }, workspace: conversation.workspace, toolMode: this.current.toolMode, signal,
+        // Outputs regenerated across turns of this conversation are the run's own work: scope is the task start.
+        const taskStart = conversation.messages.find(message => message.role === 'user')?.createdAt ?? Date.now()
+        bridge = await openSkillBridge({ catalog, runtimeDirectory: this.resources.pythonRuntime, python: this.python.pythonExecutable, environment: { ...process.env, ...this.python.environment() }, workspace: conversation.workspace, toolMode: this.current.toolMode, signal, startedAt: taskStart,
           authorize: async details => {
             const interaction = { id: randomUUID(), kind: 'permission', title: details.confirmation ? '确认执行已预览的文件操作？' : '允许技能访问这些文件？', details: JSON.stringify(details, null, 2) }
             if (await this.#ask(run, emit, interaction) !== 'allow') throw new Error('The user denied the skill operation.')
           } })
-        const userText = conversation.messages.filter(message => message.role === 'user').map(message => message.parts[0].text).join('\n')
+        // Scale from the whole conversation corpus, not only user text (CTX-01).
+        const userText = conversation.messages.flatMap(message => message.parts.map(part => part.text || '')).join('\n')
         const events = this.harness.run({
           directory: this.conversations.directory(conversationId), workspace: conversation.workspace, signal, text: prompt, messageId: randomUUID(),
           profile: { modelId: endpoint.modelId, modelName: endpoint.modelName, baseUrl: gateway.profile.baseUrl, contextWindow: endpoint.contextWindow, outputTokenLimit: endpoint.outputTokenLimit, toolMode: this.current.toolMode },
@@ -250,14 +255,21 @@ export class SparkACEHarness {
         await gateway.close()
       }
     })().catch(failure => { error = failure }).finally(async () => {
+      run.settled = true
       emit({ type: 'run.finished', runId, ...(error ? controller.signal.aborted ? { error: '已停止', stopped: true } : { error: error.message } : {}) })
       for (const id of run.requests.keys()) this.interactions.get(id)?.reject(new Error('执行已结束'))
       this.runs.delete(conversationId)
-      await this.conversations.save(conversation)
+      await this.conversations.save(conversation).catch(() => {})
       queue.end()
     })
-    yield* queue
-    await work
+    run.done = work
+    try {
+      yield* queue
+    } finally {
+      // A consumer that stops iterating early ends the run: abort its model/tool work and wait for it.
+      if (!run.settled) controller.abort(new Error('已停止'))
+      await work
+    }
   }
   #ask(run, emit, interaction) {
     emit({ type: 'interaction.requested', interaction })
@@ -266,7 +278,11 @@ export class SparkACEHarness {
   #wait(run, id) {
     return new Promise((resolve, reject) => {
       this.interactions.set(id, { resolve, reject, run })
-    }).finally(() => { this.interactions.delete(id); run.requests.delete(id); run.emit({ type: 'interaction.resolved', id }) })
+    }).finally(() => {
+      this.interactions.delete(id); run.requests.delete(id)
+      // A settled run must not emit (or trigger another save) for an interaction resolved late.
+      if (!run.settled) run.emit({ type: 'interaction.resolved', id })
+    })
   }
   /** Answers an interaction: 'allow' | 'deny' for a permission, one answer array per question (or null to skip) for questions. */
   respond(id, value) {
@@ -283,7 +299,10 @@ export class SparkACEHarness {
   }
   stop(conversationId) { this.runs.get(conversationId)?.controller.abort(new Error('已停止')) }
   async close() {
-    for (const run of this.runs.values()) run.controller.abort(new Error('应用退出'))
+    const runs = [...this.runs.values()]
+    for (const run of runs) run.controller.abort(new Error('应用退出'))
+    // Wait for every run's kernel process and bridge to finish before returning.
+    await Promise.allSettled(runs.map(run => run.done).filter(Boolean))
     await this.models.close()
   }
 }

@@ -9,9 +9,9 @@ import { SparkMark } from './SparkMark.jsx'
 import { ChatFlow } from './chat/ChatFlow.jsx'
 import { Composer } from './composer/Composer.jsx'
 import { ApprovalPanel, QuestionPanel } from './chat/Interactions.jsx'
-import css from '../ui/ConversationRoot.module.css'
-import hero from '../ui/HeroShell.module.css'
-import chatCss from '../ui/ChatView.module.css'
+import css from '../ui/slim.module.css'
+import hero from '../ui/slim.module.css'
+import chatCss from '../ui/slim.module.css'
 
 /** Publishes the body's live width as the px custom properties the deepseek-harness width rules read. */
 function useBodyWidth() {

@@ -11,8 +11,6 @@ import { serveStatic } from '@hono/node-server/serve-static'
 import { RESPONSE_ALREADY_SENT } from '@hono/node-server/utils/response'
 import open from 'open'
 import { pickNativePath } from './pick-native-path.js'
-import { openPrivacyService } from './privacy.js'
-import { checkPrivacyApi, resolvePrivacyApi } from './privacy-api.js'
 import { SparkACEHarness } from '@sparkaceharness/core'
 import { languageFrom, noticeText } from '@sparkaceharness/core/locale'
 
@@ -23,6 +21,8 @@ const LOOPBACK = new Set(['127.0.0.1', 'localhost', '[::1]'])
 // Streaming deltas reach the browser in one event per frame; a comment line keeps idle streams open.
 const FRAME_MS = 16
 const HEARTBEAT_MS = 15_000
+const MAX_UPLOAD_BYTES = 64 * 1024 * 1024
+const UPLOAD_TTL_MS = 60 * 60 * 1000
 
 const sameToken = (value, token) => typeof value === 'string' && value.length === token.length && timingSafeEqual(Buffer.from(value), Buffer.from(token))
 
@@ -35,7 +35,7 @@ function eventHub() {
 }
 
 /** The engine's calls, as the browser makes them. */
-function engineApi({ engine, hub, uploadsDir, privacy }) {
+function engineApi({ engine, hub, uploadsDir }) {
   const stream = async (conversationId, text, files) => {
     let batch = [], timer = null
     const flush = () => { timer = null; if (batch.length) { void hub.emit('run-events', { conversationId, events: batch }); batch = [] } }
@@ -60,14 +60,6 @@ function engineApi({ engine, hub, uploadsDir, privacy }) {
     removeConversation: id => engine.conversations.remove(id),
     renameConversation: (id, title) => engine.renameConversation(id, title),
     send(conversationId, text, files) { stream(conversationId, text, files).catch(error => hub.emit('run-error', { conversationId, message: error.message })) },
-    readPrivacySettings: () => privacy.readSettings(),
-    privacyStatus: progressId => privacy.status(progressId),
-    preparePrivacyEnvironment: () => privacy.prepareEnvironment(),
-    downloadPrivacyPackage: () => privacy.downloadPackage(),
-    cancelPrivacyPackageDownload: () => privacy.cancelPackageDownload(),
-    removePrivacyPackage: () => privacy.removePackage(),
-    savePrivacySettings: settings => privacy.saveSettings(settings),
-    redactText: request => privacy.redact(request),
     respond: (id, value) => engine.respond(id, value),
     stop: conversationId => engine.stop(conversationId),
     steer: (conversationId, text) => engine.steer(conversationId, text),
@@ -120,8 +112,8 @@ function engineApi({ engine, hub, uploadsDir, privacy }) {
   }
 }
 
-function createApp({ engine, hub, token, uploadsDir, frontend, privacy }) {
-  const api = engineApi({ engine, hub, uploadsDir, privacy })
+function createApp({ engine, hub, token, uploadsDir, frontend }) {
+  const api = engineApi({ engine, hub, uploadsDir })
   const app = new Hono()
   const unauthenticatedNotice = (c, text) => noticeText(text, languageFrom(c.req.header('accept-language')?.split(',')[0]))
 
@@ -171,7 +163,10 @@ function createApp({ engine, hub, token, uploadsDir, frontend, privacy }) {
   app.post('/api/uploads', async c => {
     const body = await c.req.parseBody({ all: true })
     const paths = []
+    let total = 0
     for (const file of [body.files].flat()) {
+      total += file.size
+      if (total > MAX_UPLOAD_BYTES) return c.json({ error: '上传内容超过 64 MB 上限' }, 413)
       const directory = path.join(uploadsDir, randomUUID())
       await fs.mkdir(directory, { recursive: true })
       const target = path.join(directory, path.basename(file.name))
@@ -183,9 +178,11 @@ function createApp({ engine, hub, token, uploadsDir, frontend, privacy }) {
 
   app.get('/api/events', c => streamSSE(c, async stream => {
     hub.clients.add(stream)
-    stream.onAbort(() => { hub.clients.delete(stream) })
-    await stream.writeSSE({ event: 'connected', data: '{}' })
-    while (!stream.aborted) { await stream.sleep(HEARTBEAT_MS); if (!stream.aborted) await stream.write(': heartbeat\n\n') }
+    try {
+      stream.onAbort(() => { hub.clients.delete(stream) })
+      await stream.writeSSE({ event: 'connected', data: '{}' })
+      while (!stream.aborted) { await stream.sleep(HEARTBEAT_MS); if (!stream.aborted) await stream.write(': heartbeat\n\n') }
+    } finally { hub.clients.delete(stream) }
   }))
 
   // Development: Vite answers on the Node response directly (modules, HMR client, index.html).
@@ -209,22 +206,26 @@ export async function startWeb({ dataDir, resourcesDir, port, openBrowser, dev }
   if (!dev && !await fs.stat(path.join(DIST, 'index.html')).then(() => true, () => false)) throw new Error(`缺少网页构建产物 ${DIST}：请先运行 pnpm --filter @sparkaceharness/web build`)
   const uploadsDir = path.join(dataDir, 'uploads')
   await fs.rm(uploadsDir, { recursive: true, force: true })
+  const sweepUploads = () => fs.readdir(uploadsDir, { withFileTypes: true }).then(entries => Promise.all(entries.filter(entry => entry.isDirectory()).map(async entry => {
+    const directory = path.join(uploadsDir, entry.name)
+    const stat = await fs.stat(directory).catch(() => null)
+    if (stat && Date.now() - stat.mtimeMs > UPLOAD_TTL_MS) await fs.rm(directory, { recursive: true, force: true })
+  })), () => {})
+  const uploadSweep = setInterval(sweepUploads, 15 * 60 * 1000)
+  uploadSweep.unref?.()
   const hub = eventHub()
   let modelsTimer = null
   const engine = await SparkACEHarness.open({ dataDir, resourcesDir, onModelsChange() {
-    modelsTimer ??= setTimeout(async () => { modelsTimer = null; void hub.emit('models', await engine.models.state()) }, 200)
+    modelsTimer ??= setTimeout(() => {
+      modelsTimer = null
+      engine.models.state().then(state => hub.emit('models', state), error => console.error('[web] models event failed', error.message))
+    }, 200)
+    modelsTimer.unref?.()
   } })
   engine.warmUp()
   const token = randomBytes(32).toString('base64url')
   const frontend = dev ? { middlewares: null } : null
-  const privacy = await openPrivacyService({
-    dataDir, resourcesDir,
-    isChatBusy: () => engine.runs.size > 0,
-    getLocalBase: () => engine.models.filename(engine.models.model('spark-x2.6-1.7b')),
-    resolveApi: () => resolvePrivacyApi(engine.settings().model),
-    checkApi: checkPrivacyApi,
-  })
-  const app = createApp({ engine, hub, token, uploadsDir, frontend, privacy })
+  const app = createApp({ engine, hub, token, uploadsDir, frontend })
   const server = await new Promise(resolve => { const instance = serve({ fetch: app.fetch, hostname: '127.0.0.1', port }, () => resolve(instance)) })
   if (dev) {
     const { createServer } = await import('vite')
@@ -233,14 +234,13 @@ export async function startWeb({ dataDir, resourcesDir, port, openBrowser, dev }
     server.once('close', () => { void vite.close() })
   }
   const url = `http://127.0.0.1:${server.address().port}/auth?token=${token}`
-  privacy.prepareEnvironment()
   if (openBrowser) await open(url)
   return {
     url,
     async close() {
-      clearTimeout(modelsTimer)
+      clearTimeout(modelsTimer); clearInterval(uploadSweep)
       await new Promise(resolve => { server.close(resolve); server.closeAllConnections() })
-      await Promise.all([engine.close(), privacy.close()])
+      await engine.close()
     },
   }
 }

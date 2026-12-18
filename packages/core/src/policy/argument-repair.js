@@ -46,8 +46,11 @@ function withoutOptionalNulls(value, schema) {
 
 function check(schema, args) {
   const validate = validatorFor(schema)
-  const valid = validate(withoutOptionalNulls(structuredClone(args), schema))
-  return { valid, errors: valid ? [] : validate.errors }
+  // Ajv coerces in place; return the coerced clone so callers get the exact object that validated
+  // (the bridge validates again with coerceTypes:false).
+  const value = withoutOptionalNulls(structuredClone(args), schema)
+  const valid = validate(value)
+  return { valid, errors: valid ? [] : validate.errors, value }
 }
 
 /** Removes commas that directly precede `]` or `}` outside strings. */
@@ -183,11 +186,13 @@ function validationError(name, schema, lines) {
  * and otherwise throws a teaching validation error (the kernel reports a throw here as the tool result).
  */
 export function prepareArguments(name, schema, args) {
-  if (!isObject(schema) || check(schema, args).valid) return args
+  if (!isObject(schema)) return args
+  const initial = check(schema, args)
+  if (initial.valid) return initial.value
   const problems = []
   const repaired = repairValue(structuredClone(args), schema, problems)
   const result = check(schema, repaired)
-  if (result.valid) return repaired
+  if (result.valid) return result.value
   // A JSON text that failed to parse is reported by its broken spot, not as "must be object".
   const unparsed = new Set(problems.map(line => line.match(/^ {2}- (\S+):/)[1]))
   // The same mistake in every row is one mistake: report it once with its count.

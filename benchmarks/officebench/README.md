@@ -1,6 +1,6 @@
 <div align="center">
 
-<p><img src="../../docs/assets/logo.svg" alt="SparkACEHarness Logo" width="44" /></p>
+
 
 <h1>Spark-ACE OfficeBench</h1>
 
@@ -15,7 +15,7 @@
 
 <p>
   <b>English</b> &nbsp;·&nbsp;
-  <a href="README.zh-CN.md">简体中文</a> &nbsp;·&nbsp;
+  
   <a href="data/OfficeBench_core20_V1.1.zip">Download Suite</a> &nbsp;·&nbsp;
   <a href="#reference-baseline">Baseline</a> &nbsp;·&nbsp;
   <a href="#task-suite">Task Suite</a> &nbsp;·&nbsp;
@@ -37,45 +37,7 @@
 Every task provides 100% synthetic business materials (zero real customer or personal records), a natural-language request, and explicit deliverable requirements—paired with evaluator-side reference answers, reference outputs, and a 14-criterion rubric.
 
 - **Dataset version**: `EDGE-TIERED-20-MULTIFORMAT-V1.1-20261215`
-- **Target systems**: Small quantized models and agent harnesses on consumer macOS / Windows laptops, as well as any agent system with equivalent local file capabilities (disclose environment and tool conditions in comparisons).
-
----
-
-## Reference Baseline
-
-End-to-end offline baseline on all 20 tasks using **SparkACEHarness** with local **Spark-X2.6-1.7B (`Q4_K_M`)** (isolated workspaces, concurrency = 1):
-
-| System & Model | Natural Delivery | Office-Usable | Strict Pass | Latency (Median / Mean) | Avg Tokens / Task (In / Out) | Avg Tool Calls |
-|:---|:---:|:---:|:---:|:---:|:---:|:---:|
-| **SparkACEHarness + Spark-X2.6-1.7B (`Q4_K_M`)** | **100%** *(20/20)* | **90%** *(18/20)* | **70%** *(14/20)* | **77.3 s** / 147.3 s | **116.6K** / **7.8K** | **14.9** |
-
-<sub>Environment: Apple M4 Pro (48 GB unified memory, Metal), Spark-X2.6-1.7B <code>Q4_K_M</code>, default 256K context, fully offline with zero external API calls (latency varies with hardware and context window). Definitions: Natural Delivery = completed with zero timeouts/crashes and valid on-disk deliverables; Office-Usable = directly usable or needing only minor edits; Strict Pass = all business rules, calculations, and output formats verified exact on first pass. Input tokens reflect cumulative multi-step logical prompt volume (prefixes are reused locally via KV Prompt Cache; median total 99.3K tokens/task).</sub>
-
----
-
-## Capabilities and Dataset Composition
-
-| Capability | How it appears in the tasks | Representative tasks |
-|:---|:---|:---|
-| **Document understanding & extraction** | Read multi-format sources, extract facts, entities, dates, and states into summaries and action lists | `DOC-01`, `DOC-02`, `MT-01` |
-| **Knowledge retrieval & application** | Locate provisions in supplied policies, resolve conditions, and write source-grounded responses | `KB-01`, `KB-02` |
-| **Logical reasoning & rule decisions** | Connect multiple sources across eligibility, effective versions, cutoff times, and workflow states | `HR-01`, `KB-02`, `MT-02`, `OF-02` |
-| **Math & data analysis** | Weighted aggregation, grouped totals, salary/budget reconciliation, and exercise verification | `QA-02`, `PS-02`, `HR-01`, `EX-01`, `EX-02` |
-| **Instruction following & constraints** | Respect language, length, formats, scope, and confirmation gates; preserve missing/pending values | `DOC-01`, `HR-02`, `PC-01`, `PC-02` |
-| **Tool use & programmatic execution** | Coordinate file I/O, computation, artifact generation, and actual disk operations (scripts, SQL, or structured tools) | `QA-01`, `QA-02`, `PC-01`, `PC-02` |
-
-### Dataset Overview
-
-| Property | V1.1 Specification |
-|:---|:---|
-| Tasks | 20 (12 foundational / 6 applied workflows / 2 integrated challenges) |
-| Primary business documents | 32 (across `DOCX`, `XLSX`, `PDF`, `PPTX`, `TXT`, `MD`) |
-| Required deliverables | 23 editable Word / Excel / JSON execution records, plus actual image renaming verification |
-| File-operation fixtures | 6 images, 10 cleanup samples, and 1 out-of-scope protected file |
-| Default support | Blank output templates (`inputs/模板/`), held consistent across comparisons |
-| Scoring rubric | 4 dimensions, 14 criteria, 100 points; core correctness graded via fixed per-task subgroups |
-| Language | Primarily Chinese business tasks; 4 tasks include English instructions, documents, fields, or status labels |
-| Data provenance | 100% synthetic business materials, zero real personal or customer records |
+- **Target systems**: Small quantized models and agent harnesses on consumer macOS laptops, as well as any agent system with equivalent local file capabilities (disclose environment and tool conditions in comparisons).
 
 ---
 
@@ -186,32 +148,6 @@ python3 benchmarks/officebench/scripts/prepare.py prepare --all --workspace /tmp
 > **Anti-Contamination Rule**: Never place `评测专用_不提供给模型/` (reference answers and outputs) inside any workspace accessible to the evaluated agent. `scripts/prepare.py prepare` excludes it automatically.
 
 **6-Task Smoke Subset**: Start with `DOC-01`, `QA-01`, `KB-01`, `DOC-02`, `OF-01`, and `ET-01` to exercise all six primary input formats before running the full 20-task suite.
-
----
-
-## Archive Layout
-
-Unpacking `data/OfficeBench_core20_V1.1.zip` yields:
-
-```text
-OfficeBench_core20_V1.1/端侧Benchmark标准测试集/
-├── 00_设计说明.md / .docx
-├── 01_使用说明.md
-├── 02_题库核验说明.md
-├── 03_复核结论与修订记录.md
-├── case清单.xlsx
-├── 用例索引.json
-├── 质量核验.json
-├── 01_基础能力/                 # 12 foundational tasks (each with case.md & inputs/)
-├── 02_场景应用/                 # 6 applied workflows
-├── 03_综合挑战/                 # 2 integrated challenges
-└── 评测专用_不提供给模型/       # Evaluator-only material (never exposed to agent)
-    ├── 逐题标准答案/
-    ├── 参考成果/
-    ├── 14项加权评分规则.json
-    ├── 20题_14项加权评分表.xlsx
-    └── 文件指纹.json
-```
 
 ---
 

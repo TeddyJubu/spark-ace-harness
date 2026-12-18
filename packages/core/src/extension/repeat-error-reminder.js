@@ -38,6 +38,8 @@ function scriptText(command, cwd) {
 export function scriptHint(command, active, cwd = process.cwd()) {
   if (typeof command !== 'string' || !/python/i.test(command)) return null
   const text = scriptText(command, cwd)
+  // .docx/.pptx templates genuinely need Python; the table SQL hint does not apply.
+  if (/\.docx|\.pptx|python-docx|python-pptx/i.test(text) && !/\.xlsx|\.csv/i.test(text)) return null
   const work = SCRIPT_WORK.find(item => item.pattern.test(text) && item.tools.some(tool => active.includes(tool)))
   return work ? work.text : null
 }
@@ -66,6 +68,9 @@ export function registerRepeatErrorReminder(kernel) {
         kernel.sendMessage({ customType: SCRIPT_HINT_TYPE, content: hint, display: false }, { deliverAs: 'steer' })
       }
     }
+    // A user's permission denial is not a syntax loop: it must not count toward error reminders.
+    const denial = event.isError && /user denied|用户拒绝|permission denied|denied the skill/i.test(JSON.stringify(event.result?.content || ''))
+    if (denial) return
     const signature = errorSignature(event.toolName, event.isError, event.result?.content)
     const count = tracker.record(signature, turn)
     if (!count) return

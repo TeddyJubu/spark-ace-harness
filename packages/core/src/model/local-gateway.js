@@ -8,18 +8,31 @@ const MAX_BODY_BYTES = 64 * 1024 * 1024
 function readBody(req) {
   return new Promise((resolve, reject) => {
     const chunks = []
-    let size = 0
-    req.on('data', (chunk) => {
+    let size = 0, settled = false
+    const done = (error, value) => {
+      if (settled) return
+      settled = true
+      req.off('data', onData); req.off('end', onEnd); req.off('close', onClose); req.off('aborted', onClose); req.off('error', done)
+      if (error) reject(error)
+      else resolve(value)
+    }
+    const onData = chunk => {
       size += chunk.length
       if (size > MAX_BODY_BYTES) {
-        reject(Object.assign(new Error('请求内容过大'), { status: 413 }))
+        done(Object.assign(new Error('请求内容过大'), { status: 413 }))
         req.destroy()
         return
       }
       chunks.push(chunk)
-    })
-    req.on('end', () => resolve(Buffer.concat(chunks)))
-    req.on('error', reject)
+    }
+    const onEnd = () => done(null, Buffer.concat(chunks))
+    // A client that disconnects mid-upload never sends 'end': reject instead of hanging the handler.
+    const onClose = () => { if (!req.complete) done(Object.assign(new Error('请求已中断'), { status: 400, aborted: true })) }
+    req.on('data', onData)
+    req.on('end', onEnd)
+    req.on('close', onClose)
+    req.on('aborted', onClose)
+    req.on('error', done)
   })
 }
 
@@ -76,6 +89,14 @@ export class LocalModelGateway {
     }
     const controller = new AbortController()
     res.on('close', () => { if (!res.writableFinished) controller.abort() })
+    // Aborting must end a pending upstream read: race reads against the abort signal and cancel the reader.
+    let onAbort
+    const aborted = new Promise((_, reject) => {
+      onAbort = () => reject(Object.assign(new Error('请求已取消'), { aborted: true }))
+      if (controller.signal.aborted) onAbort()
+      else controller.signal.addEventListener('abort', onAbort, { once: true })
+    })
+    aborted.catch(() => {})
     let lease = null
     try {
       const body = await readBody(req)
@@ -99,12 +120,13 @@ export class LocalModelGateway {
         try {
           upstream = await forward()
           reader = upstream.body?.getReader()
-          first = await reader?.read()
+          first = reader ? await Promise.race([reader.read(), aborted]) : undefined
           if (first?.done && upstream.ok) throw new Error('本地模型在开始输出前关闭了响应流')
         } catch (error) {
-          reader?.releaseLock()
-          reader = null
-          if (controller.signal.aborted || !await lease.retry?.()) throw error
+          // Always cancel before releasing: releasing the lock alone leaves the llama-server slot pinned.
+          if (reader) { await reader.cancel().catch(() => {}); reader.releaseLock(); reader = null }
+          if (controller.signal.aborted) return
+          if (!await lease.retry?.()) throw error
           continue
         }
         if (upstream.status < 500 || !await lease.retry?.()) break
@@ -112,7 +134,10 @@ export class LocalModelGateway {
         reader?.releaseLock()
         reader = null
       }
-      if (controller.signal.aborted) { reader?.releaseLock(); return }
+      if (controller.signal.aborted) {
+        if (reader) { await reader.cancel().catch(() => {}); reader.releaseLock() }
+        return
+      }
       res.writeHead(upstream.status, {
         'Content-Type': upstream.headers.get('content-type') || 'application/json',
         'Cache-Control': 'no-cache',
@@ -134,6 +159,7 @@ export class LocalModelGateway {
       console.error('[local-model] 网关请求失败', error?.status || 503, error?.cause?.code || '', error?.message)
       sendError(res, error?.status || 503, error?.message || String(error))
     } finally {
+      controller.signal.removeEventListener('abort', onAbort)
       lease?.release()
     }
   }

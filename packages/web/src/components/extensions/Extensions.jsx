@@ -7,8 +7,8 @@ import { Icon } from '../../ui/Icon.jsx'
 import { SkillDetail, SkillsList } from './SkillsTab.jsx'
 import { McpDetail, McpList } from './McpTab.jsx'
 import { PromptDetail, PromptsList } from './PromptsTab.jsx'
-import root from '../../ui/SettingsRoot.module.css'
-import css from './extensions.module.css'
+import root from '../../ui/slim.module.css'
+import css from '../../ui/slim.module.css'
 
 const TABS = [
   { id: 'skills', label: '技能', icon: 'skill-outline', List: SkillsList, Detail: ({ item }) => <SkillDetail id={item} /> },

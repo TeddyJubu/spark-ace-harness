@@ -11,9 +11,16 @@ import { structuredSkillGuide } from './catalog.js'
 // A failure keeps its beginning and its end: the cause of a stack trace or a tool's own
 // explanation is usually the last line, which a plain head cut drops.
 const ERROR_HEAD = 500, ERROR_TAIL = 1000
+// Large documents and write specs travel as tool arguments; 50 KB was too small for real deliverables.
+const MAX_TOOL_BYTES = 2 * 1024 * 1024
 export function errorText(message) {
   const text = String(message)
-  return text.length <= ERROR_HEAD + ERROR_TAIL ? text : `${text.slice(0, ERROR_HEAD)}\n… (${text.length - ERROR_HEAD - ERROR_TAIL} characters omitted) …\n${text.slice(-ERROR_TAIL)}`
+  if (text.length <= ERROR_HEAD + ERROR_TAIL) return text
+  // The schema hint after "Available tables and columns:" is what lets the model fix a bad query;
+  // keep it whole even when the message around it is clipped.
+  const hint = text.indexOf('Available tables and columns:')
+  if (hint >= 0) return `${text.slice(0, ERROR_HEAD)}\n… (${hint - ERROR_HEAD} characters omitted) …\n${text.slice(hint)}`
+  return `${text.slice(0, ERROR_HEAD)}\n… (${text.length - ERROR_HEAD - ERROR_TAIL} characters omitted) …\n${text.slice(-ERROR_TAIL)}`
 }
 
 /**
@@ -34,7 +41,7 @@ export async function createToolBridge({ tools, call, signal }) {
     try {
       const chunks = []
       let size = 0
-      for await (const chunk of req) { size += chunk.length; if (size > 50000) return send(413); chunks.push(chunk) }
+      for await (const chunk of req) { size += chunk.length; if (size > MAX_TOOL_BYTES) return send(413); chunks.push(chunk) }
       message = JSON.parse(Buffer.concat(chunks).toString())
       if (message?.jsonrpc !== '2.0' || message.method !== 'tools/call') return send(400)
       const { name, arguments: args = {} } = message.params || {}
@@ -74,14 +81,14 @@ export async function createToolBridge({ tools, call, signal }) {
  * structured skill runtime in the run's workspace. `authorize(details)` asks the user before a skill
  * reads outside the inputs it declared or writes files (details: { tool, targets, skill, operation, confirmation }).
  */
-export async function openSkillBridge({ catalog, runtimeDirectory, python, environment, workspace, authorize, toolMode, signal }) {
+export async function openSkillBridge({ catalog, runtimeDirectory, python, environment, workspace, authorize, toolMode, signal, startedAt = Date.now() }) {
   const executor = new StructuredSkillExecutor({ directory: runtimeDirectory })
-  const startedAt = Date.now()
   // The tool permission setting applies to skills as to native tools: a previewed change always asks;
   // otherwise "full" never asks, and "auto" asks only for targets outside the ordinary workspace files.
   const askFor = async details => {
-    if (details.confirmation) return true
+    // The permission setting applies to previewed file operations too: "full" never asks, "auto" asks for them.
     if (toolMode === 'full' || !details.targets.length) return false
+    if (details.confirmation) return true
     if (toolMode !== 'auto') return true
     // A directory read takes in everything below it: it is ordinary when a content search of it would be.
     const kind = async target => details.tool !== 'read' ? 'write' : (await fs.stat(target).catch(() => null))?.isDirectory() ? 'grep' : 'read'

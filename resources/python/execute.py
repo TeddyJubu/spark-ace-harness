@@ -12,7 +12,8 @@ PREVIEW_CHARS = 6000
 
 
 def sha(file):
-    return hashlib.sha256(Path(file).read_bytes()).hexdigest()
+    with open(file, "rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
 def snapshot(value, exclude=()):
@@ -23,8 +24,9 @@ def snapshot(value, exclude=()):
     if path.is_dir():
         files, own = {}, set(exclude)
         for file in sorted(path.rglob("*")):
+            # One stray symlink no longer breaks the scan: links are skipped (never followed).
             if file.is_symlink() or file.is_junction():
-                raise ValueError("Source directory contains a symlink or junction: " + str(file))
+                continue
             if file.is_file() and str(file) not in own:
                 files[file.relative_to(path).as_posix()] = sha(file)
         return {"path": str(path), "files": files}
@@ -107,7 +109,10 @@ def prepare(request):
     for key in operation["writes"]:
         suffix = operation["parameters"]["properties"].get(key, {}).get("suffix")
         if suffix and params.get(key) is not None and Path(params[key]).suffix.lower() != suffix:
-            params[key] = str(Path(params[key]).with_suffix(suffix))
+            current = Path(params[key])
+            known = {".md", ".txt", ".csv", ".json", ".docx", ".xlsx", ".pptx", ".pdf", ".html"}
+            # report.v2 keeps its .v2 stem: append the suffix instead of replacing a non-extension dot.
+            params[key] = str(current.with_suffix(suffix)) if current.suffix.lower() in known else str(current.with_name(current.name + suffix))
     # Outputs are known before anything is read: a directory read excludes the operation's own writes.
     writes = [str((cwd / params[key]).resolve()) for key in operation["writes"] if params.get(key) is not None]
 
@@ -346,6 +351,11 @@ if __name__ == "__main__":
                               "path": error.filename, "target": error.filename2, "winerror": error.winerror}, ensure_ascii=False), file=sys.stderr)
             sys.exit(1)
         frame = traceback.extract_tb(error.__traceback__)[-1]
-        print(json.dumps({"error": type(error).__name__, "message": str(error)[:800],
+        message = str(error)
+        hint = message.find("Available tables and columns:")
+        if len(message) > 800:
+            # Keep the schema hint whole: clipping it hides the table/column list a small model needs.
+            message = message[:800] + ("\n…\n" + message[hint:] if hint >= 800 else "…")
+        print(json.dumps({"error": type(error).__name__, "message": message,
                           "at": f"{Path(frame.filename).name}:{frame.lineno} {frame.name}"}, ensure_ascii=False), file=sys.stderr)
         sys.exit(1)

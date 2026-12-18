@@ -6,7 +6,7 @@ import { useStore } from '../../store.js'
 import { Icon } from '../../ui/Icon.jsx'
 import { GeneralSection } from './GeneralSection.jsx'
 import { ModelsSection } from './ModelsSection.jsx'
-import css from '../../ui/SettingsRoot.module.css'
+import css from '../../ui/slim.module.css'
 
 const SECTIONS = [
   { id: 'general', label: '通用', icon: 'settings-outline', View: GeneralSection },

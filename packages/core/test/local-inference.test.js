@@ -49,7 +49,8 @@ test('KV options follow the selected adapters, runtime generation, and explicit 
     assert.equal(legacy.draftDevice, null)
     assert.equal(legacy.driver, '43')
   }
-  assert.deepEqual(plan('MTL0', [{ id: 'MTL0' }]).layouts, ['default'])
+  // Apple Metal (MTL0): flash attention + Q8 KV instead of the runtime default.
+  assert.deepEqual(plan('MTL0', [{ id: 'MTL0' }]).layouts, ['q8', 'default'])
   const mixed = structuredClone(devices)
   mixed[0].kv.v8 = false
   assert.deepEqual(plan('Vulkan0,Vulkan1', mixed).layouts, ['q8', 'default'])

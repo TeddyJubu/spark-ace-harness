@@ -1,4 +1,9 @@
 import { modelTokenLimits } from '../policy/context-budget.js'
+import { RESPONSE_TOKENS } from '../model/edge-model-gateway.js'
+
+// The gateway caps one response at RESPONSE_TOKENS, so a length stop at that cap is not evidence of
+// a cramped context even when the model's declared output limit is larger.
+const effectiveOutputLimit = profile => Math.min(modelTokenLimits(profile).output ?? RESPONSE_TOKENS, RESPONSE_TOKENS)
 
 // null means the message did not say what it contained. false means it contained neither answer text nor a tool call.
 function lengthProducedAnswer(message) {
@@ -16,7 +21,7 @@ export function kernelModelError(message, profile) {
   let reason, resumable = false
   const produced = message.stopReason === 'length' ? lengthProducedAnswer(message) : null
   if (produced === false) reason = '这一轮只生成了思考，没有正文或工具调用，并已达到单次输出上限。请重试、缩小这一步，或调高输出上限。'
-  else if (message.stopReason === 'length' && Number.isFinite(message.usage?.output) && message.usage.output < modelTokenLimits(profile).output)
+  else if (message.stopReason === 'length' && Number.isFinite(message.usage?.output) && message.usage.output < effectiveOutputLimit(profile))
     reason = '响应在达到配置的输出上限前被截断，可能是上下文挤占了输出空间，已保留生成内容。请减少输入或历史后重试。'
   else if (message.stopReason === 'length') { resumable = true; reason = '输出达到长度上限，已保留生成内容。可发送“继续”，或提高模型输出上限、将任务拆分后重试。' }
   else if (/truncated response recovery failed/.test(diagnostic)) reason = '压缩重试后响应仍被提前截断，已停止自动重试并保留生成内容。请减少输入或历史后重试。'

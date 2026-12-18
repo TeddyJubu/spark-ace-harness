@@ -111,7 +111,7 @@ def validate(root, actions):
 
 SEPARATOR = re.compile(r"^\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)*\|?$")
 COLUMNS = {"path": ("原路径", "路径", "文件", "path"), "action": ("操作", "动作", "处理", "action"),
-           "target": ("新路径", "目标路径", "target"), "name": ("新文件名", "新名称", "新名"),
+           "target": ("新路径", "目标路径", "target"), "name": ("新文件名", "新名称", "新名", "name"),
            "reason": ("依据", "原因", "理由", "说明", "reason")}
 ACTIONS = {"keep": "keep", "保留": "keep", "delete": "delete", "删除": "delete", "永久删除": "delete",
            "rename": "rename", "重命名": "rename", "改名": "rename",

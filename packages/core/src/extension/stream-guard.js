@@ -1,4 +1,5 @@
 import { REPETITION_TYPE, cleanedText, runawayNotice, runawayVerdict } from '../policy/repetition.js'
+import { PREAMBLE_CHARS } from '../model/edge-model-gateway.js'
 
 // The edge model gateway turns a runaway thought into an action step and
 // cuts a looping reply; this guard keeps the runaway part out of the stored message (Hermes
@@ -30,7 +31,7 @@ export function registerStreamGuard(kernel) {
     const content = (message.content || []).map(block => block.type === 'thinking' ? { ...block, thinking: cleanedText(block.thinking || '', verdict, 'thinking') }
       : block.type === 'text' ? { ...block, text: cleanedText(block.text || '', verdict, 'text') } : block)
     // A tool call, or a reply that is not itself the loop, is an action: nothing to correct.
-    const acted = content.some(block => block.type === 'toolCall') || (verdict.field !== 'text' && Boolean(joined('text').trim()))
+    const acted = content.some(block => block.type === 'toolCall') || (verdict.field !== 'text' && joined('text').trim().length >= PREAMBLE_CHARS)
     if (!acted) pending = verdict
     return { message: { ...message, content } }
   })

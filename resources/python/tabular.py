@@ -6,11 +6,44 @@ import io
 import json
 import math
 import re
+import shutil
+import subprocess
+import tempfile
 from datetime import date, datetime
 from decimal import Decimal
 from pathlib import Path
 import duckdb
 from openpyxl import load_workbook
+
+
+def soffice():
+    """LibreOffice executable: PATH first, then the macOS application bundle."""
+    found = shutil.which("soffice") or shutil.which("soffice.exe")
+    if found:
+        return found
+    mac = Path("/Applications/LibreOffice.app/Contents/MacOS/soffice")
+    return str(mac) if mac.is_file() else None
+
+
+def recalculate_file(file):
+    """A LibreOffice-recalculated copy of a workbook, or None when LibreOffice is unavailable."""
+    office = soffice()
+    if not office:
+        return None
+    directory = Path(tempfile.mkdtemp(prefix="sparkaceharness-tabular-"))
+    source = directory / file.name
+    shutil.copyfile(file, source)
+    profile = (directory / "profile").resolve().as_uri()
+    out = directory / "out"
+    out.mkdir()
+    try:
+        subprocess.run([office, "-env:UserInstallation=" + profile, "--headless", "--convert-to", "xlsx:Calc MS Excel 2007 XML",
+                        "--outdir", str(out), str(source)], capture_output=True, text=True, check=True, timeout=120)
+    except Exception:
+        shutil.rmtree(directory, ignore_errors=True)
+        return None
+    produced = out / (source.stem + ".xlsx")
+    return (produced, lambda: shutil.rmtree(directory, ignore_errors=True)) if produced.is_file() else (shutil.rmtree(directory, ignore_errors=True) or None)
 
 
 def decode_text(file):
@@ -52,7 +85,7 @@ def sheet_names(file):
         wb.close()
 
 
-def source_rows(file, sheet=None):
+def source_rows(file, sheet=None, _recalc_retry=False):
     """Header and text rows of one CSV/TSV file or workbook sheet, plus the _source column.
     Read the way people keep tables, not the way a database would: formulas give the values Excel
     saved, a title or note row above the header is skipped, a table of bare numbers has no header,
@@ -65,15 +98,30 @@ def source_rows(file, sheet=None):
         formulas = load_workbook(file, data_only=False, read_only=True)
         try:
             values = []
+            uncached = None
             for number, (row, source) in enumerate(zip(wb[sheet].iter_rows(), formulas[sheet].iter_rows()), 1):
                 for cell, written in zip(row, source):
                     # A workbook written by a program and never opened in Excel has no saved results.
                     if written.data_type == "f" and cell.value is None:
-                        raise ValueError(f"{file.name} {sheet}!{written.coordinate} has no cached result. Open and save it in Excel, or provide the values.")
+                        uncached = f"{sheet}!{written.coordinate}"
+                        break
+                if uncached:
+                    break
                 values.append([cell.value for cell in row])
         finally:
             wb.close()
             formulas.close()
+        if uncached:
+            # Recalculate with LibreOffice before dropping the sheet (TAB-03).
+            if not _recalc_retry:
+                recalculated = recalculate_file(file)
+                if recalculated:
+                    produced, cleanup = recalculated
+                    try:
+                        return source_rows(produced, sheet, _recalc_retry=True)
+                    finally:
+                        cleanup()
+            raise ValueError(f"{file.name} {uncached} has no cached result. Open and save it in Excel, or provide the values.")
     else:
         raise ValueError(f"{file.name} is not a spreadsheet. Use CSV, TSV, XLSX, XLSM, or JSON from calculate or files_scan. Use read for Word, PDF, and text.")
     filled = lambda row: sum(value is not None and str(value).strip() != "" for value in row)
@@ -102,8 +150,9 @@ def source_rows(file, sheet=None):
         names.append(unique)
 
     def text(value):
-        # An empty cell is NULL whether it came from a workbook or a CSV, so `IS NULL` means the same.
-        if value is None or value == "":
+        # An empty cell is NULL whether it came from a workbook or a CSV, so `IS NULL` means the same;
+        # a whitespace-only cell is empty too (TAB-01).
+        if value is None or value == "" or (isinstance(value, str) and not value.strip()):
             return None
         return value.isoformat() if isinstance(value, (datetime, date)) else str(value)
     rows = []
@@ -115,7 +164,26 @@ def source_rows(file, sheet=None):
     return names + ["_source"], rows
 
 
-WORKBOOKS = {}
+class Connection:
+    """A per-query context around a DuckDB connection: the workbook alias map and notes live and die
+    with it instead of in module globals shared across calls (leak #12)."""
+
+    def __init__(self, raw):
+        self.raw = raw
+        self.workbooks = {}
+        self.notes = []
+
+    def __getattr__(self, name):
+        return getattr(self.raw, name)
+
+    def close(self):
+        self.raw.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
 
 
 def load_tables(connection, data, base):
@@ -137,7 +205,7 @@ def load_tables(connection, data, base):
         for name in {n.casefold() for n in names}:
             counts[name] = counts.get(name, 0) + 1
     tables, provenance = {}, []
-    WORKBOOKS[id(connection)] = {}
+    connection.workbooks = {}
     for path, sheet, names in planned:
         if path.suffix.lower() == ".json":
             headers, rows, types = result_rows(path)
@@ -157,7 +225,7 @@ def load_tables(connection, data, base):
         name = unique[0] if unique else f"{path.stem}_{sheet}"
         if sheet is not None and len(names) == 1:
             for key in (path.name.casefold(), path.stem.casefold()):
-                WORKBOOKS[id(connection)].setdefault(key, []).append(name)
+                connection.workbooks.setdefault(key, []).append(name)
         connection.execute(f"CREATE TABLE {quote(name)} ({', '.join(quote(h) + ' ' + t for h, t in zip(headers, types))})")
         if rows:
             connection.executemany(f"INSERT INTO {quote(name)} VALUES ({','.join('?' for _ in headers)})", rows)
@@ -168,7 +236,7 @@ def load_tables(connection, data, base):
     return tables, provenance
 
 
-NUMBER = re.compile(r"-?(?:0|[1-9]\d*)(?:\.\d+)?")
+NUMBER = re.compile(r"-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][-+]?\d+)?")
 
 
 def typed(headers, rows):
@@ -181,8 +249,9 @@ def typed(headers, rows):
         values = [row[index] for row in rows if row[index] is not None]
         if header == "_source" or not values or not all(NUMBER.fullmatch(value) for value in values):
             types.append("VARCHAR")
-        elif all("." not in value and len(value.lstrip("-")) <= 15 for value in values):
-            types.append("BIGINT")
+        elif all("." not in value and "e" not in value.lower() for value in values):
+            # 16+ digit IDs (bank/card/ID numbers) stay lossless text; Excel and DOUBLE lose digits.
+            types.append("BIGINT" if all(len(value.lstrip("-")) <= 15 for value in values) else "VARCHAR")
         else:
             types.append("DOUBLE")
     cast = {"BIGINT": int, "DOUBLE": float}
@@ -258,6 +327,9 @@ def discover(text, cwd, given=()):
         relative = path.relative_to(cwd)
         if len(relative.parts) > 5 or any(part.startswith(".") for part in relative.parts):
             continue
+        # A template folder holds forms to fill in, not the data a bare table name means (TAB-04).
+        if len(relative.parts) > 1 and relative.parts[0] == "inputs" and relative.parts[1] == "模板":
+            continue
         try:
             if path.suffix.lower() in TABLE_FILES:
                 # A workbook's file name finds it even with several sheets: loaded, the query's
@@ -293,6 +365,8 @@ def missing_tables(text, base):
     names, workbooks = [], {}
     for path in sorted(Path(base).rglob("*")):
         relative = path.relative_to(base)
+        if len(relative.parts) > 1 and relative.parts[0] == "inputs" and relative.parts[1] == "模板":
+            continue
         if len(relative.parts) <= 5 and not any(p.startswith(".") for p in relative.parts) and path.suffix.lower() in TABLE_FILES:
             try:
                 tables = sheet_names(path) if path.suffix.lower() in (".xlsx", ".xlsm") else [path.stem]
@@ -306,8 +380,8 @@ def missing_tables(text, base):
 
 
 def connect():
-    return duckdb.connect(config={"enable_external_access": False, "autoinstall_known_extensions": False,
-                                  "autoload_known_extensions": False, "python_enable_replacements": False})
+    return Connection(duckdb.connect(config={"enable_external_access": False, "autoinstall_known_extensions": False,
+                                             "autoload_known_extensions": False, "python_enable_replacements": False}))
 
 
 def query_rows(connection, tables, query):
@@ -316,17 +390,14 @@ def query_rows(connection, tables, query):
         headers, types, values = run_query(connection, query)
     except duckdb.Error as error:
         listing = "；".join(f"{quote(t)}({', '.join(c)})" for t, c in tables.items())
-        hint = workbook_hint({a or b for a, b in REFERENCE.findall(query)}, WORKBOOKS.get(id(connection), {}))
+        hint = workbook_hint({a or b for a, b in REFERENCE.findall(query)}, getattr(connection, 'workbooks', {}))
         raise ValueError(f"{hint + chr(10) if hint else ''}{error}\nAvailable tables and columns: {listing}") from None
     fanned = joined_rows(connection, query, len(values))
     if fanned:
-        NOTES.append(fanned)
+        # Facts about a query worth knowing before its rows go into a deliverable; the operation that
+        # ran it returns them as `notes`. Nothing is refused for them. Kept per connection (no stale leak).
+        getattr(connection, 'notes', []).append(fanned)
     return distinct(headers), types, [[excel_value(value) for value in row] for row in values]
-
-
-# Facts about a query worth knowing before its rows go into a deliverable; the operation that ran
-# it returns them as `notes`. Nothing is refused for them.
-NOTES = []
 
 
 def joined_rows(connection, query, count):
@@ -366,7 +437,7 @@ def excel_value(value):
             raise ValueError("Cannot write the result losslessly to Excel. Specify the precision.")
         return result
     if isinstance(value, float) and not math.isfinite(value):
-        return None   # x/0: a blank cell, as a person leaves it; one zero denominator used to fail the whole query (QA-02)
+        raise ValueError("Result contains NaN or Infinity (check division by zero). Use NULLIF or a WHERE filter.")
     if isinstance(value, int) and not isinstance(value, bool) and len(str(abs(value))) > 15:
         raise ValueError("Integer exceeds Excel precision. Use CAST AS VARCHAR.")
     if isinstance(value, (date, datetime)):
@@ -411,25 +482,6 @@ def quoted_columns(connection, query):
     return "".join(parts + [pattern.sub(lambda m: quote(m.group(1)), query[last:])])
 
 
-def column_literals(connection, query):
-    """'完成量' written where a column belongs: in a SELECT list, a single-quoted text that is exactly a
-    column name of a loaded table is that column. PS-02 (round 3) selected '访次ID' AS 访次ID and
-    delivered twelve rows of header text. Texts after = < > LIKE IN or THEN/ELSE are values and stay."""
-    columns = {row[0] for row in connection.execute("SELECT column_name FROM information_schema.columns").fetchall()} - {"_source"}
-    def in_list(position):
-        depth = 0
-        for index in range(position - 1, -1, -1):
-            depth += {")": 1, "(": -1}.get(query[index], 0)
-            if depth < 0:
-                return re.search(r"\bIN\s*$", query[:index], re.I) is not None
-        return False
-
-    def replace(match):
-        before, text = match.group(1), match.group(2)
-        return before + quote(text) if text in columns and not in_list(match.start(2)) else match.group(0)
-    return re.sub(r"((?:\bSELECT(?:\s+DISTINCT)?|,|\()\s*)'((?:[^']|'')+)'(?=\s*(?:\bAS\b|,|\bFROM\b|\)|$))", replace, query, flags=re.I)
-
-
 def unshadowed(connection, query):
     """A CTE named like the table it reads (WITH 工单 AS (SELECT … FROM 工单)) reads that table:
     inside the CTE's own body the name is qualified as main."工单". DuckDB otherwise reports a
@@ -457,7 +509,7 @@ def workbook_tables(connection, query):
     uses stands for it, when exactly one holds the most of them. ET-02 (round 5) wrote the file name
     six times and never acted on the hint naming the sheets. An even tie keeps the query, and the
     error then lists the sheets."""
-    workbooks = WORKBOOKS.get(id(connection), {})
+    workbooks = getattr(connection, 'workbooks', {})
     words = {a or b for a, b in re.findall(r'"((?:[^"]|"")+)"|([^\W\d][\w]*)', query)}
     for first, second in REFERENCE.findall(query):
         written = (first or second).replace('""', '"')
@@ -478,7 +530,7 @@ def workbook_tables(connection, query):
 def run_query(connection, query):
     """The query's columns, types and rows. A query the model over-escaped (\\" for ") is read
     once more without the backslashes, since \\" is never valid DuckDB syntax outside a string."""
-    query = quoted_columns(connection, column_literals(connection, unshadowed(connection, quoted_tables(connection, workbook_tables(connection, file_references(query))))))
+    query = quoted_columns(connection, unshadowed(connection, quoted_tables(connection, workbook_tables(connection, file_references(query)))))
     attempts = [query] + ([query.replace('\\"', '"')] if '\\"' in query else [])
     for index, text in enumerate(attempts):
         try:
@@ -490,3 +542,27 @@ def run_query(connection, query):
         except duckdb.Error:
             if index == len(attempts) - 1:
                 raise
+
+
+def percent_formats(file, headers, sheet=None):
+    """Percent number formats by column: 0.05 stored with format 0.00% is 5%, and the model must be
+    told the scale (TAB-02)."""
+    try:
+        wb = load_workbook(file, data_only=False, read_only=True)
+    except Exception:
+        return {}
+    try:
+        ws = wb[sheet] if sheet and sheet in wb.sheetnames else wb[wb.sheetnames[0]]
+        found = {}
+        for row in ws.iter_rows():
+            for cell in row:
+                if cell.value is None:
+                    continue
+                fmt = cell.number_format or ""
+                if "%" in fmt:
+                    index = cell.column - 1
+                    if 0 <= index < len(headers) - 1:
+                        found.setdefault(headers[index], {"format": fmt, "scale": "0..1 (e.g. 0.05 = 5%)"})
+        return found
+    finally:
+        wb.close()

@@ -1,6 +1,0 @@
-/* A destructive confirmation: the deepseek-harness primary button in the error colour. */
-.danger,
-.danger:hover:not(:disabled) {
-  background: var(--dsw-alias-state-error-primary);
-  color: var(--dsw-alias-label-primary-foreground);
-}

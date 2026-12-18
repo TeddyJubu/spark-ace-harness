@@ -1,7 +1,7 @@
 """Local relational calculation on explicitly authorized sources, using DuckDB."""
 import json
 from pathlib import Path
-from tabular import NOTES, REFERENCE, connect, load_tables, missing_tables, query_rows, result_rows, sheet_names, source_rows, typed
+from tabular import REFERENCE, connect, load_tables, missing_tables, percent_formats, query_rows, result_rows, sheet_names, source_rows, typed
 
 
 PAGE_CHARS = 8000
@@ -67,6 +67,8 @@ def sheet_overview(path, names):
         shown.append({"sheet": name, "columns": headers[:-1], "total": len(rows), "rows": sample})
         if found := blanks(headers, rows):
             shown[-1]["blank_cells"] = found
+        if formats := percent_formats(path, headers, name):
+            shown[-1]["column_formats"] = formats
     result = {"file": path.name, "sheet_count": len(names), "sheets": shown,
               "next": "Use worksheet names as SQL table names. To see more rows, call inspect with sheet and offset."}
     if len(names) > OVERVIEW_SHEETS:
@@ -91,7 +93,10 @@ def inspect_file(file, base, sheet=None, offset=0, limit=None):
             sheet = names[0]
     headers, rows = source_rows(path, sheet)
     # Shown with the types SQL sees: 17 is a number to SUM, "017" is text.
-    return page(headers, typed(headers, rows)[1], offset, limit)
+    result = page(headers, typed(headers, rows)[1], offset, limit)
+    if formats := percent_formats(path, headers, sheet):
+        result["column_formats"] = formats
+    return result
 
 
 def calculate(data, query, base, *, basis="", output=None):
@@ -103,11 +108,12 @@ def calculate(data, query, base, *, basis="", output=None):
     with connect() as connection:
         tables, provenance = load_tables(connection, data, base)
         headers, types, rows = query_rows(connection, tables, query)
+        notes = list(connection.notes)
     # QA-01, QA-02 and HR-01 (20261120) computed the right rows, then typed them into a Markdown
     # table by hand and got them wrong; the result itself can be the sheet.
     reuse = [f"Reuse these rows in Excel by putting SELECT * FROM {Path(output).stem} in an excel SQL block."] if output and rows else []
     return {"basis": basis, "query": query, "sources": provenance, "types": types,
-            "row_count": len(rows), "columns": headers, "notes": NOTES + reuse, "sheets": [
+            "row_count": len(rows), "columns": headers, "notes": notes + reuse, "sheets": [
                 {"name": "结果", "headers": headers, "rows": rows},
                 {"name": "核对说明", "headers": ["类别", "说明"], "rows": [
                     ["统计依据", basis], ["查询", query],

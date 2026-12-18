@@ -30,7 +30,10 @@ export class KernelEvents {
   }
   start() {
     this.outputStartedAt = null; this.offset = 0
+    const previous = this.current
     this.current = this.count++ === 0 ? this.initialId : randomUUID()
+    // Only the live assistant message keeps its parts; earlier messages were already emitted as events.
+    if (previous !== null && previous !== this.current) for (const key of [...this.parts.keys()]) if (key.startsWith(`${previous}:`)) { this.parts.delete(key); this.pending.delete(key) }
     return this.count > 1 ? [{ type: 'message.created', messageId: this.current }] : []
   }
   // One event per window instead of per token. The buffered text is already in
@@ -177,8 +180,11 @@ export class KernelEvents {
       if (!tool || tool.name !== event.toolName) throw new Error('SparkACEHarness 工具事件缺少对应调用')
       const part = this.parts.get(`${tool.messageId}:${tool.partId}`)
       const ended = event.type === 'tool_execution_end'
-      return this.snapshot(tool.messageId, { ...part, status: ended ? (event.isError ? 'failed' : 'completed') : 'running',
+      const events = this.snapshot(tool.messageId, { ...part, status: ended ? (event.isError ? 'failed' : 'completed') : 'running',
         summary: ended ? outputText(event.result) : event.type === 'tool_execution_update' ? outputText(event.partialResult) : '' })
+      // A finished tool call needs no entry any more: permission/question placeholders arrive before the end.
+      if (ended) this.tools.delete(event.toolCallId)
+      return events
     }
     return []
   }

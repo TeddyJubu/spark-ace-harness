@@ -1,0 +1,29 @@
+ObjC.import('AppKit')
+
+function run(argv) {
+  const options = JSON.parse(argv[0])
+  const app = $.NSApplication.sharedApplication
+  app.setActivationPolicy($.NSApplicationActivationPolicyAccessory)
+
+  // Standard edit shortcuts are dispatched through the application menu, including in Go to Folder.
+  const menu = $.NSMenu.alloc.init
+  menu.addItem($.NSMenuItem.alloc.init)
+  const item = $.NSMenuItem.alloc.init
+  const edit = $.NSMenu.alloc.initWithTitle('Edit')
+  item.submenu = edit
+  menu.addItem(item)
+  for (const [name, action, key] of [['Cut', 'cut:', 'x'], ['Copy', 'copy:', 'c'], ['Paste', 'paste:', 'v'], ['Select All', 'selectAll:', 'a']]) {
+    edit.addItemWithTitleActionKeyEquivalent(name, action, key)
+  }
+  app.mainMenu = menu
+
+  const panel = $.NSOpenPanel.openPanel
+  panel.message = options.title
+  panel.canChooseDirectories = options.mode === 'directory'
+  panel.canChooseFiles = options.mode === 'file'
+  panel.canCreateDirectories = options.mode === 'directory'
+  if (options.start) panel.directoryURL = $.NSURL.fileURLWithPath(options.start)
+  if (options.extensions.length) panel.allowedFileTypes = options.extensions
+  $.NSOperationQueue.mainQueue.addOperationWithBlock(() => app.activateIgnoringOtherApps(true))
+  return JSON.stringify(panel.runModal === $.NSModalResponseOK ? ObjC.unwrap(panel.URL.path) : null)
+}

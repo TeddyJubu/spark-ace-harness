@@ -1,0 +1,33 @@
+/* Page mount defaults, from deepseek-ai/deepseek-harness packages/client/web/src/base.css (MIT, see ../LICENSE). */
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+}
+
+html {
+  -webkit-text-size-adjust: 100%;
+  text-size-adjust: 100%;
+}
+
+body {
+  font-family: var(--dsw-font-family);
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  color: var(--dsw-alias-label-primary);
+  background: var(--dsw-alias-bg-base);
+  text-autospace: normal;
+}
+
+code,
+pre {
+  text-autospace: no-autospace;
+}
+
+button,
+input,
+select,
+textarea {
+  font-family: inherit;
+}

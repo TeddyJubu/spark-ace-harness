@@ -1,0 +1,13 @@
+node_modules/
+.venv-privacy/
+.cache/
+dist/
+*.log
+.DS_Store
+resources/local-model/runtime/
+resources/bin/
+.env
+.env.*
+
+.impeccable/
+/demos/

@@ -1,0 +1,63 @@
+{
+  "version": 1,
+  "script": "scripts/workbook.py",
+  "operations": {
+    "view": {
+      "description": "Inspect an existing workbook. Omit sheet for visibility, used ranges, last cells, and value/formula counts. Set sheet for its content and samples, and range for cell-by-cell output including formula results.",
+      "function": "view",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "file": {"type": "string", "minLength": 1, "description": "Workbook path, .xlsx or .xlsm."},
+          "sheet": {"type": "string", "minLength": 1, "description": "Worksheet name, e.g. Sheet1."},
+          "range": {"type": "string", "minLength": 1, "description": "Range such as A1:H20, B12, or C:C. Maximum 300 cells."}
+        },
+        "required": ["file"],
+        "additionalProperties": false
+      },
+      "args": [{"parameter": "file"}, {"read": "cwd", "parameter": "file"}],
+      "kwargs": {"sheet": {"parameter": "sheet"}, "cells": {"parameter": "range"}},
+      "reads": ["file"],
+      "writes": [],
+      "dependencies": [],
+      "tool": "op_edge_workbook_view"
+    },
+    "query": {
+      "description": "Query workbook cells through SQL. cells has sheet, address, row, col, col_no, number, text, formula, format, and refs. sheets has one row per worksheet. Use it for sums, counts, formulas, and references.",
+      "function": "query",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "file": {"type": "string", "minLength": 1, "description": "Workbook path, .xlsx or .xlsm."},
+          "query": {"type": "string", "minLength": 1, "description": "One DuckDB SELECT, e.g. SELECT SUM(number) FROM cells WHERE sheet = 'Sheet1' AND col IN ('A','C')."}
+        },
+        "required": ["file", "query"],
+        "additionalProperties": false
+      },
+      "args": [{"parameter": "file"}, {"read": "cwd", "parameter": "file"}, {"parameter": "query"}],
+      "reads": ["file"],
+      "writes": [],
+      "dependencies": [],
+      "tool": "op_edge_workbook_query"
+    },
+    "edit": {
+      "description": "Edit and save the workbook in place. Each SQL block or Markdown table is a step. Return sheet and address plus value (NULL clears, = starts a formula), format, width in Excel character units, or height in points. Recalculates formulas and returns counts by step.",
+      "function": "edit",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "file": {"type": "string", "minLength": 1, "description": "Path of the workbook to edit, .xlsx or .xlsm."},
+          "spec": {"type": "string", "minLength": 1, "description": "One or more SQL blocks (SELECT … FROM cells …) or a Markdown table such as | sheet | address | value |."}
+        },
+        "required": ["file", "spec"],
+        "additionalProperties": false
+      },
+      "args": [{"parameter": "file"}, {"read": "cwd", "parameter": "file"}, {"parameter": "spec"}],
+      "reads": ["file"],
+      "writes": [],
+      "mutates": [{"parameter": "file"}],
+      "dependencies": [],
+      "tool": "op_edge_workbook_edit"
+    }
+  }
+}

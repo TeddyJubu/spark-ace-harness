@@ -1,0 +1,241 @@
+{
+  "version": 1,
+  "script": "scripts/tables.py",
+  "operations": {
+    "inspect": {
+      "description": "Inspect columns, row counts, and sample rows. For an Excel file with several sheets and no sheet argument, return each sheet's columns, count, and first three rows. Also reads calculate result JSON.",
+      "function": "inspect_file",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "file": {
+            "type": "string",
+            "minLength": 1,
+            "description": "A CSV, TSV, XLSX, XLSM, or calculate result JSON file."
+          },
+          "sheet": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Worksheet name. Omit to read the only sheet or list an overview for several sheets."
+          },
+          "offset": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Row offset."
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 200,
+            "description": "Maximum rows. Omit to return all rows that fit."
+          }
+        },
+        "required": [
+          "file"
+        ],
+        "additionalProperties": false
+      },
+      "args": [
+        {
+          "parameter": "file"
+        },
+        {
+          "read": "cwd",
+          "parameter": "file"
+        }
+      ],
+      "kwargs": {
+        "sheet": {
+          "parameter": "sheet"
+        },
+        "offset": {
+          "parameter": "offset",
+          "default": 0
+        },
+        "limit": {
+          "parameter": "limit"
+        }
+      },
+      "reads": [
+        "file"
+      ],
+      "writes": [],
+      "dependencies": [],
+      "tool": "op_edge_tables_inspect"
+    },
+    "calculate": {
+      "description": "Run one read-only DuckDB SELECT. Write the full result to output JSON. Read computed values in preview.rows. The outer row_count counts result rows.",
+      "function": "calculate",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "data": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "type": "string",
+              "minLength": 1
+            },
+            "description": "Usually omit. SQL can use worksheet or CSV/result JSON names directly. List input files when multiple files share a table name."
+          },
+          "query": {
+            "type": "string",
+            "minLength": 1,
+            "description": "One DuckDB SELECT, optionally with WITH. For a grand total use SUM over all rows. Add filters or groups only when requested. _source identifies the original row. Cast text to numbers or dates as needed."
+          },
+          "basis": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Optional methodology, e.g. scope, units, and sign-off or effective-date criteria. Included in the result."
+          },
+          "output": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Result JSON path, e.g. work/step1.json."
+          }
+        },
+        "required": [
+          "query",
+          "output"
+        ],
+        "additionalProperties": false
+      },
+      "args": [
+        {
+          "parameter": "data",
+          "read": "inline"
+        },
+        {
+          "parameter": "query"
+        },
+        {
+          "read": "cwd",
+          "parameter": "output"
+        }
+      ],
+      "reads": [],
+      "writes": [
+        "output"
+      ],
+      "dependencies": [
+        {
+          "parameter": "data",
+          "inline": true,
+          "pointer": "/*",
+          "relative": "cwd"
+        }
+      ],
+      "result_file": "output",
+      "summary_fields": [
+        "row_count",
+        "columns",
+        "basis",
+        "notes"
+      ],
+      "summary_preview": 10,
+      "tool": "op_edge_tables_calculate",
+      "kwargs": {
+        "basis": {
+          "parameter": "basis",
+          "default": ""
+        },
+        "output": {
+          "parameter": "output"
+        }
+      },
+      "discover": [
+        {
+          "parameter": "data",
+          "from": "query"
+        }
+      ]
+    },
+    "excel": {
+      "description": "Create an Excel deliverable. Under each Markdown level-two heading, use one table or fenced SQL query. Write the full query output without copying rows by hand.",
+      "script": "scripts/excel.py",
+      "function": "render_markdown",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "spec": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Markdown with ## Sheet name followed by a table such as | Column 1 | Column 2 | or a fenced SQL query. Numbers and percentages become numeric cells. A leading = starts a formula. Other prose goes in a notes sheet."
+          },
+          "output": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Output .xlsx path.",
+            "suffix": ".xlsx"
+          },
+          "data": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1
+            },
+            "description": "Usually omit. SQL can use worksheet or CSV/result JSON names directly. List input files when multiple files share a table name."
+          },
+          "replace": {
+            "type": "boolean",
+            "description": "Set to true only to replace a file from before the task. Regenerate this run's files at the same path."
+          }
+        },
+        "required": [
+          "spec",
+          "output"
+        ],
+        "additionalProperties": false
+      },
+      "args": [
+        {
+          "parameter": "spec",
+          "read": "inline"
+        },
+        {
+          "parameter": "output"
+        }
+      ],
+      "kwargs": {
+        "base": {
+          "parameter": "output",
+          "read": "cwd"
+        },
+        "data": {
+          "parameter": "data",
+          "read": "inline"
+        },
+        "replace_existing": {
+          "parameter": "replace",
+          "default": false
+        }
+      },
+      "reads": [],
+      "writes": [
+        "output"
+      ],
+      "dependencies": [
+        {
+          "parameter": "data",
+          "inline": true,
+          "pointer": "/*",
+          "relative": "cwd"
+        }
+      ],
+      "summary_fields": [
+        "sheets",
+        "rows",
+        "formulas",
+        "validation",
+        "notes"
+      ],
+      "tool": "op_edge_tables_excel",
+      "discover": [
+        {
+          "parameter": "data",
+          "from": "spec"
+        }
+      ]
+    }
+  }
+}

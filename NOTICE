@@ -1,0 +1,25 @@
+SparkACEHarness
+Copyright 2026 XHToken Authors
+
+The agent kernel, the decoding gateway, the context and execution mechanisms,
+the structured skills, the local web workspace, the on-device text redaction
+gateway, the cloud-to-edge skill kit and the Spark-ACE OfficeBench suite are
+developed by the SparkACEHarness authors.
+
+Third-party components keep their own copyright notices and licenses:
+
+- @earendil-works/pi-coding-agent (MIT) — agent runtime dependency of the agent kernel;
+  modified by patches/@earendil-works__pi-coding-agent@1.4.0.patch.
+- llama.cpp (MIT) — on-device inference, built from the pinned commit in
+  resources/local-model/runtime.json.
+- uv (Apache-2.0 OR MIT) — fetched at a pinned version to provision the skill runtime;
+  version and checksums in resources/uv.json.
+- Python packages of the skill runtime, installed at the hashes in
+  resources/python/requirements.lock.
+- deepseek-ai/deepseek-harness (MIT) — layout, style sheets, design tokens and icon artwork of
+  the web UI, copied and adapted into packages/web/src/ui; license in packages/web/src/ui/LICENSE.
+- npm dependencies listed in pnpm-lock.yaml.
+
+Model weights are not distributed in this repository or its packages. They are downloaded
+from their publishers at the revisions and checksums in resources/local-model/catalog.json
+and remain under their own licenses.

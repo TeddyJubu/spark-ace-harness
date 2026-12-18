@@ -1,0 +1,8 @@
+{
+  "source_commit": "d956c27c03b8ec6ea139f7920d6c86c4ea4b9dec",
+  "rules_sha256": {
+    "policies/default.yaml": "c32210570515f2aef3bfd8c12cce2d80a231cb18e3f24140896e27e1c86eb403",
+    "policies/rules.zh.yaml": "c54e0174333b235f1177847c86bc761b903073b689ee2a0ec551c49258808592",
+    "src/privacy_gateway/detectors/rules.py": "064d5853f0ecb4bf59f172f06a041701ba40705aa9ff6045d966c4c13736f61c"
+  }
+}

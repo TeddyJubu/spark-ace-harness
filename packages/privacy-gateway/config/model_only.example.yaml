@@ -1,0 +1,10 @@
+pipeline: model_only
+local_llm:
+  backend: embedded
+  base_model_path: D:/models/Spark-X2.6-1.7B
+  model_package_path: ../models/spark-x26-17b-replay65-850
+  device: auto
+  cpu_threads: 2
+  queue_capacity: 64
+  response_protocol: entity_spans
+  input_protocol: text

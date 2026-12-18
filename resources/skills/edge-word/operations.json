@@ -1,0 +1,88 @@
+{
+  "version": 1,
+  "script": "scripts/word.py",
+  "operations": {
+    "markdown": {
+      "description": "Generate Word from Markdown. For short documents pass the body in spec. For longer documents write one Markdown file per section and combine them in files.",
+      "function": "render_markdown",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "spec": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Markdown body. Optional with files, where it is appended last."
+          },
+          "files": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "type": "string",
+              "minLength": 1
+            },
+            "description": "Markdown section paths in order, e.g. [\"work/01_overview.md\", \"work/02_E201.md\"]."
+          },
+          "output": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Output Word .docx path.",
+            "suffix": ".docx"
+          },
+          "replace": {
+            "type": "boolean",
+            "description": "Set to true only to replace a file from before the task. Regenerate this run's files at the same path."
+          }
+        },
+        "required": [
+          "output"
+        ],
+        "additionalProperties": false,
+        "description": "Provide contents directly. A JSON configuration file or Python script is unnecessary."
+      },
+      "args": [
+        {
+          "parameter": "spec",
+          "read": "inline"
+        },
+        {
+          "parameter": "output"
+        }
+      ],
+      "writes": [
+        "output"
+      ],
+      "reads": [],
+      "dependencies": [
+        {
+          "parameter": "files",
+          "inline": true,
+          "pointer": "/*",
+          "relative": "cwd"
+        }
+      ],
+      "kwargs": {
+        "replace_existing": {
+          "parameter": "replace",
+          "default": false
+        },
+        "files": {
+          "parameter": "files",
+          "read": "inline"
+        },
+        "base": {
+          "parameter": "output",
+          "read": "cwd"
+        }
+      },
+      "summary_fields": [
+        "blocks",
+        "tables",
+        "characters",
+        "validation",
+        "repeated",
+        "deduplicated"
+      ],
+      "tool": "op_edge_word_markdown"
+    }
+  }
+}

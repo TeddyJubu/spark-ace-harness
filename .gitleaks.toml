@@ -1,0 +1,13 @@
+title = "SparkACEHarness gitleaks configuration"
+
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Synthetic secret/JWT/PEM fixtures used solely to unit-test the local text redaction detector"
+paths = [
+  '''^packages/privacy-gateway/tests/test_context_detection\.py$''',
+  '''^packages/privacy-gateway/tests/test_credential_uri_boundaries\.py$''',
+  '''^packages/privacy-gateway/tests/test_rules\.py$''',
+  '''^packages/privacy-gateway/tests/test_service\.py$''',
+]

@@ -1,0 +1,40 @@
+[build-system]
+requires = ["setuptools>=77", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "privacy-gateway"
+version = "0.3.0rc6"
+description = "Spark 1.7B paired LoRA/head inference and optional redaction Harness."
+readme = "README.md"
+requires-python = ">=3.11"
+license = "LicenseRef-Pending"
+dependencies = ["httpx>=0.27,<1", "pydantic>=2.8,<3", "PyYAML>=6,<7"]
+
+[project.optional-dependencies]
+local = ["torch==2.9.1", "transformers==4.57.1", "tokenizers==0.22.2", "peft==0.18.0", "safetensors==0.6.2", "accelerate==1.11.0"]
+native = ["numpy>=1.26,<3", "tokenizers==0.22.2", "safetensors==0.6.2"]
+web = ["markdown-it-py>=3,<5"]
+serve = ["fastapi>=0.115,<1", "uvicorn>=0.30,<1"]
+attachments = ["openpyxl>=3.1,<4", "pypdf>=5,<7"]
+fincuge = ["openpyxl>=3.1,<4"]
+dev = ["pytest>=8,<10", "pytest-asyncio>=0.24,<2", "ruff>=0.8,<1"]
+
+[project.scripts]
+privacy-gateway = "privacy_inference.cli:main"
+privacy-evaluate = "privacy_inference.evaluation:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+"privacy_gateway.prompts" = ["*.txt"]
+"privacy_gateway" = ["data/config/*.yaml", "data/policies/*.yaml"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"

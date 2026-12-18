@@ -1,0 +1,15 @@
+name: Feature request
+description: Propose a workflow, skill or runtime capability.
+body:
+  - type: textarea
+    id: workflow
+    attributes:
+      label: Office workflow
+      description: The task you want done on-device, the files involved, and the result you expect to receive.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposal
+      description: How the harness, a skill or the runtime should behave. Mention the model sizes and hardware it should run on.

@@ -1,0 +1,32 @@
+{
+  "name": "sparkaceharness-workspace",
+  "version": "0.1.0",
+  "description": "Edge-Cloud Asymmetry reference paradigm and production on-device agent harness for 1.7B-class local models.",
+  "license": "Apache-2.0",
+  "homepage": "https://github.com/XHToken/spark-ace-harness",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/XHToken/spark-ace-harness.git"
+  },
+  "bugs": {
+    "url": "https://github.com/XHToken/spark-ace-harness/issues"
+  },
+  "private": true,
+  "type": "module",
+  "packageManager": "pnpm@11.5.2",
+  "engines": {
+    "node": ">=24.11"
+  },
+  "scripts": {
+    "check": "pnpm -r --if-present run check && node --test packages/core/test/*.test.js",
+    "test": "node --test packages/core/test/*.test.js",
+    "runtime:build": "node scripts/build-local-model.mjs",
+    "runtime:package": "node scripts/package-local-model.mjs",
+    "runtime:fetch": "node scripts/fetch-runtimes.mjs",
+    "runtime:fetch:model": "node scripts/fetch-local-model.mjs",
+    "runtime:fetch:uv": "node scripts/fetch-uv.mjs",
+    "build": "pnpm --filter @sparkaceharness/web build",
+    "web": "node scripts/fetch-runtimes.mjs --allow-missing-chat-runtime && pnpm build && node packages/web/server/start.js",
+    "dev": "node scripts/fetch-runtimes.mjs --allow-missing-chat-runtime && node packages/web/server/start.js --dev"
+  }
+}

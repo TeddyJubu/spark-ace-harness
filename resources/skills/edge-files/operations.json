@@ -1,0 +1,196 @@
+{
+  "version": 1,
+  "script": "scripts/files.py",
+  "operations": {
+    "scan": {
+      "description": "List files, sizes, and modification times. Hidden entries starting with a dot are excluded.",
+      "function": "scan",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "root": {
+            "type": "string",
+            "minLength": 1,
+            "default": ".",
+            "description": "Directory relative to the workspace. Omit to scan the workspace."
+          },
+          "output": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Optional JSON inventory path, e.g. work/inventory.json. Query inventory in a files_plan SQL block."
+          }
+        },
+        "additionalProperties": false
+      },
+      "args": [
+        {
+          "parameter": "root"
+        }
+      ],
+      "kwargs": {
+        "output": {
+          "parameter": "output",
+          "read": "inline"
+        }
+      },
+      "writes": [
+        "output"
+      ],
+      "reads": [
+        "root"
+      ],
+      "dependencies": [],
+      "result_file": "output",
+      "summary_fields": [
+        "total"
+      ],
+      "tool": "op_edge_files_scan"
+    },
+    "plan": {
+      "description": "Create a file organization plan from a Markdown table or SQL block. An Excel preview is optional.",
+      "function": "plan",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "root": {
+            "type": "string",
+            "minLength": 1,
+            "default": ".",
+            "description": "Directory relative to the workspace. Omit for the workspace root. Table paths are relative to this root."
+          },
+          "spec": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Markdown table or fenced SQL result with path, action, target, and optional reason. Actions are delete, rename, or keep. For rename, set target to the full path relative to root."
+          },
+          "preview": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Optional output path for an Excel preview.",
+            "suffix": ".xlsx"
+          },
+          "data": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1
+            },
+            "description": "Usually omit. SQL can use worksheet or CSV/result JSON names directly. List input files when multiple files share a table name."
+          }
+        },
+        "required": [
+          "spec"
+        ],
+        "additionalProperties": false
+      },
+      "managed": {
+        "plan_file": {
+          "path": ".sparkaceharness/文件计划.json"
+        }
+      },
+      "args": [
+        {
+          "parameter": "root",
+          "read": "path"
+        },
+        {
+          "parameter": "spec"
+        },
+        {
+          "parameter": "plan_file"
+        },
+        {
+          "parameter": "preview"
+        }
+      ],
+      "writes": [
+        "plan_file",
+        "preview"
+      ],
+      "reads": [],
+      "dependencies": [
+        {
+          "parameter": "data",
+          "inline": true,
+          "pointer": "/*",
+          "relative": "cwd"
+        }
+      ],
+      "summary_fields": [
+        "counts",
+        "changes",
+        "changes_omitted"
+      ],
+      "tool": "op_edge_files_plan",
+      "kwargs": {
+        "data": {
+          "parameter": "data",
+          "read": "inline"
+        },
+        "base": {
+          "parameter": "plan_file",
+          "read": "cwd"
+        }
+      },
+      "discover": [
+        {
+          "parameter": "data",
+          "from": "spec"
+        }
+      ]
+    },
+    "apply": {
+      "description": "Apply the latest file organization plan. SparkACEHarness asks for confirmation before executing.",
+      "function": "apply",
+      "parameters": {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": false
+      },
+      "managed": {
+        "plan_file": {
+          "path": ".sparkaceharness/文件计划.json",
+          "missing": "No plan is available. Use files_plan first."
+        },
+        "journal": {
+          "path": ".sparkaceharness/文件操作记录.json"
+        }
+      },
+      "args": [
+        {
+          "parameter": "plan_file"
+        },
+        {
+          "parameter": "journal"
+        }
+      ],
+      "writes": [
+        "journal"
+      ],
+      "reads": [
+        "plan_file"
+      ],
+      "dependencies": [
+        {
+          "parameter": "plan_file",
+          "pointer": "/root",
+          "relative": "cwd"
+        }
+      ],
+      "mutates": [
+        {
+          "parameter": "plan_file",
+          "pointer": "/root",
+          "relative": "cwd"
+        }
+      ],
+      "summary_fields": [
+        "deleted",
+        "renamed",
+        "kept"
+      ],
+      "confirmation": true,
+      "tool": "op_edge_files_apply"
+    }
+  }
+}

@@ -1,0 +1,22 @@
+name: Bug report
+description: Report a reproducible problem with the web UI, a local model or a skill.
+body:
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: SparkACEHarness version or commit, browser, operating system, CPU/GPU and memory, and the model in use (catalog ID or custom endpoint). Exclude credentials.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Steps to reproduce
+      description: Use synthetic files. Include the request you sent, the expected result and the actual result.
+    validations:
+      required: true
+  - type: textarea
+    id: evidence
+    attributes:
+      label: Relevant errors
+      description: The error shown in the app or terminal. Redact private content, local paths and personal details before sharing.

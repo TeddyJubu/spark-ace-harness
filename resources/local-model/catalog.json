@@ -1,0 +1,40 @@
+{
+  "schema": 1,
+  "models": [
+    {
+      "id": "spark-x2.6-1.7b",
+      "name": "Spark-X2.6-1.7B",
+      "description": "体积更小、响应更快，支持文档分类、对话与任务执行。",
+      "repository": "XHToken/Spark-X2.6-1.7B-GGUF",
+      "revision": "d975b0a516dc8246432468178e28bc32d1ba52dc",
+      "files": [
+        {
+          "role": "model",
+          "path": "Spark-X2.6-1.7B-Q4_K_M.gguf",
+          "name": "Spark-X2.6-1.7B-Q4_K_M.gguf",
+          "size": 1768720512,
+          "sha256": "7abd9859c10924be3c583945456fa9b25d0569484876105a7b7376f7938fffb7",
+          "url": "https://www.modelscope.cn/models/XHToken/Spark-X2.6-1.7B-GGUF/resolve/d975b0a516dc8246432468178e28bc32d1ba52dc/Spark-X2.6-1.7B-Q4_K_M.gguf"
+        }
+      ],
+      "memoryMiB": 6400,
+      "draft": {
+        "repository": "XHToken/Spark-X2.6-1.7B-DSpark-GGUF",
+        "revision": "58d66fbc8f9670377e0e45b596fda4e012628d94",
+        "source": {
+          "path": "Spark-X2.6-1.7B-DSpark.gguf",
+          "name": "Spark-X2.6-1.7B-DSpark.gguf",
+          "size": 695644960,
+          "sha256": "dee86dedb7fe73766520f987d86418815e9432ddd59b40cd2b864f14864bdeab",
+          "url": "https://www.modelscope.cn/models/XHToken/Spark-X2.6-1.7B-DSpark-GGUF/resolve/58d66fbc8f9670377e0e45b596fda4e012628d94/Spark-X2.6-1.7B-DSpark.gguf"
+        },
+        "file": {
+          "path": "Spark-X2.6-1.7B-DSpark-Q8_0-backbone.gguf",
+          "name": "Spark-X2.6-1.7B-DSpark-Q8_0-backbone.gguf",
+          "size": 403682080,
+          "sha256": "05551f7523892ce5717ec1f03643c91980e354da8f70d4d01ad8099f19f4dea7"
+        }
+      }
+    }
+  ]
+}

@@ -1,0 +1,27 @@
+--- a/src/models/spark2_5.cpp
++++ b/src/models/spark2_5.cpp
+@@ -138,6 +138,12 @@
+     cb(cur, "result_norm", -1);
+     res->t_embd = cur;
+ 
++    // Spark span detection consumes final normalized token features only.
++    if (cparams.embeddings && cparams.pooling_type == LLAMA_POOLING_TYPE_NONE) {
++        ggml_build_forward_expand(gf, cur);
++        return;
++    }
++
+     cur = build_lora_mm(model.output, cur);
+     cb(cur, "result_output", -1);
+     res->t_logits = cur;
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -2040,7 +2040,8 @@
+     const auto n_embd     = hparams.n_embd;
+     const auto n_embd_out = hparams.n_embd_out();
+ 
+-    bool has_logits     = true;
++    bool has_logits     = !(model.arch == LLM_ARCH_SPARK2_5 && cparams.embeddings
++                            && cparams.pooling_type == LLAMA_POOLING_TYPE_NONE);
+     bool has_embd       = cparams.embeddings;
+     bool has_embd_nextn = cparams.embeddings_nextn;
+ 

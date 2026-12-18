@@ -1,0 +1,22 @@
+{
+  "name": "@sparkaceharness/core",
+  "version": "0.1.0",
+  "description": "SparkACEHarness engine: the on-device agent harness, local model runtime and structured skills.",
+  "type": "module",
+  "license": "Apache-2.0",
+  "exports": {
+    ".": "./src/index.js",
+    "./transcript": "./src/engine/transcript.js",
+    "./local-model": "./src/model/local-model.js",
+    "./locale": "./src/locale.js",
+    "./storage": "./src/engine/store.js",
+    "./python-environment": "./src/skills/python-env.js"
+  },
+  "engines": { "node": ">=24.11" },
+  "dependencies": {
+    "@earendil-works/pi-coding-agent": "1.4.0",
+    "ajv": "8.18.0",
+    "fflate": "0.8.3",
+    "yaml": "2.9.1"
+  }
+}

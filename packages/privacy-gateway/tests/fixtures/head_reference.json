@@ -1,0 +1,52 @@
+{
+  "reference": "Original trained BiGRU/EfficientGlobalPointer implementation, CPU float32,eval",
+  "torch_version": "2.8.0+cpu",
+  "seed": 20261215,
+  "threads": 1,
+  "feature_shape": [
+    47,
+    2052
+  ],
+  "logit_shape": [
+    10,
+    47,
+    47
+  ],
+  "threshold": 0.0,
+  "head_weight_sha256": "6656985ad8072404fea98b1c166bce9c50aad7b1207bf2c0f9b85be0346bcc8a",
+  "head_config": {
+    "method": "bigru_global_pointer",
+    "input_dim": 2052,
+    "projection_dim": 256,
+    "gru_hidden_dim": 128,
+    "dropout": 0.1,
+    "inner_dim": 64,
+    "max_span_length": 315,
+    "span_threshold": 0.0,
+    "boundary_weight": 0.5,
+    "boundary_pos_weight": 20.0
+  },
+  "state_dict_keys": [
+    "encoder.gru.bias_hh_l0",
+    "encoder.gru.bias_hh_l0_reverse",
+    "encoder.gru.bias_ih_l0",
+    "encoder.gru.bias_ih_l0_reverse",
+    "encoder.gru.weight_hh_l0",
+    "encoder.gru.weight_hh_l0_reverse",
+    "encoder.gru.weight_ih_l0",
+    "encoder.gru.weight_ih_l0_reverse",
+    "encoder.project.0.bias",
+    "encoder.project.0.weight",
+    "pointer.qk.bias",
+    "pointer.qk.weight",
+    "pointer.type_bias.bias",
+    "pointer.type_bias.weight"
+  ],
+  "reference_decoded": [],
+  "old_new_logits_bit_exact_on_build_host": true,
+  "original_source_sha256": {
+    "bigru_gp_head.py": "1971dd4bfea70ad06d7106c6765b18d3d821618a8a79b2ad417ec4da52c681b2",
+    "advanced_heads.py": "cfcb4150105c8fb3e164151aa5a0526245d4868b92c3396b5306fc9127a49d45",
+    "location_heads.py": "3ecc6835c28647ddc4b31f8f807310bbc371d06caa9ae84575e2b60d7d544a83"
+  }
+}

@@ -1,0 +1,14 @@
+# Release, runtime pins and verification changes require maintainer attention.
+/.github/ @OLDyade
+/package.json @OLDyade
+/pnpm-lock.yaml @OLDyade
+/pnpm-workspace.yaml @OLDyade
+/patches/ @OLDyade
+/resources/local-model/ @OLDyade
+/resources/python/requirements.lock @OLDyade
+/resources/uv.json @OLDyade
+/scripts/ @OLDyade
+/SECURITY.md @OLDyade
+/LICENSE @OLDyade
+/CODE_OF_CONDUCT.md @OLDyade
+/CONTRIBUTING.md @OLDyade

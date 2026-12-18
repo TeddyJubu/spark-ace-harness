@@ -1,0 +1,195 @@
+name: Runtime Release
+
+on:
+  push:
+    tags:
+      - "runtime-*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to publish (defaults to release.tag in resources/local-model/runtime.json)"
+        required: false
+        type: string
+        default: ""
+      publish:
+        description: "Create or update a GitHub Release with the built archives"
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: runtime-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build runtime (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: darwin-arm64
+            os: macos-latest
+            platform: darwin
+            arch: arm64
+          - target: win32-x64
+            os: windows-2025
+            platform: win32
+            arch: x64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    env:
+      VULKAN_SDK_VERSION: "1.4.363.1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+
+      - name: Install pnpm and workspace dependencies
+        shell: bash
+        run: |
+          npm install --global pnpm@11.5.2
+          pnpm install --frozen-lockfile --ignore-scripts
+
+      - name: Install LunarG Vulkan SDK (Windows)
+        if: matrix.platform == 'win32'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $version = $env:VULKAN_SDK_VERSION
+          $sdkRoot = "C:\VulkanSDK\$version"
+          $installer = Join-Path $env:RUNNER_TEMP "vulkan-sdk-$version.exe"
+          $url = "https://sdk.lunarg.com/sdk/download/$version/windows/vulkan-sdk.exe"
+          Write-Host "Downloading Vulkan SDK $version from $url"
+          curl.exe -fsSL --retry 3 --retry-delay 5 -o $installer $url
+          if ($LASTEXITCODE -ne 0) { throw "Failed to download Vulkan SDK $version" }
+          & $installer --root $sdkRoot --accept-licenses --default-answer --confirm-command install copy_only=1
+          if ($LASTEXITCODE -ne 0) { throw "Failed to install Vulkan SDK $version" }
+          $sdkBin = Join-Path $sdkRoot "Bin"
+          if (-not (Test-Path (Join-Path $sdkBin "glslc.exe"))) { throw "glslc.exe not found under $sdkBin" }
+          "VULKAN_SDK=$sdkRoot" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          $sdkBin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          & (Join-Path $sdkBin "glslc.exe") --version
+
+      - name: Build pinned local-model runtime
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/build-local-model.mjs --platform "${{ matrix.platform }}" --arch "${{ matrix.arch }}"
+
+      - name: Smoke-test compiled binary
+        shell: bash
+        run: |
+          set -euo pipefail
+          runtime_dir="resources/local-model/runtime/${{ matrix.target }}"
+          if [ "${{ matrix.platform }}" = "win32" ]; then
+            binary="${runtime_dir}/llama-server.exe"
+          else
+            binary="${runtime_dir}/llama-server"
+          fi
+          "$binary" --version
+          "$binary" --list-devices
+
+      - name: Package and verify runtime archive
+        shell: bash
+        run: node scripts/package-local-model.mjs --platform "${{ matrix.platform }}" --arch "${{ matrix.arch }}" --out dist/runtime
+
+      - name: Upload runtime archive artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: runtime-${{ matrix.target }}
+          path: dist/runtime/*
+          if-no-files-found: error
+
+  publish:
+    name: Publish runtime release
+    needs: build
+    if: github.event_name == 'push' || inputs.publish == true
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download all runtime artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: runtime-*
+          path: dist/runtime
+          merge-multiple: true
+
+      - name: Assemble and verify SHA256SUMS.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd dist/runtime
+          LC_ALL=C sort -k2 -- ./*.sha256 > SHA256SUMS.txt
+          rm -f -- ./*.sha256
+          sha256sum -c SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Generate artifact build provenance attestations
+        if: github.event.repository.private == false
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            dist/runtime/*.tar.gz
+            dist/runtime/*.zip
+            dist/runtime/SHA256SUMS.txt
+
+      - name: Create or update GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "push" ]; then
+            release_tag="$REF_NAME"
+          elif [ -n "$INPUT_TAG" ]; then
+            release_tag="$INPUT_TAG"
+          else
+            release_tag="$(jq -r '.release.tag // ""' resources/local-model/runtime.json)"
+          fi
+          if [ -z "$release_tag" ]; then
+            echo "No release tag specified." >&2
+            exit 1
+          fi
+
+          {
+            echo "## Prebuilt Local Inference Runtimes (\`${release_tag}\`)"
+            echo ""
+            echo "Built directly via \`pnpm runtime:build\` from \`resources/local-model/runtime.json\`."
+            echo ""
+            echo "### SHA-256 Checksums"
+            echo ""
+            echo '```text'
+            cat dist/runtime/SHA256SUMS.txt
+            echo '```'
+          } > release-notes.md
+
+          if gh release view "$release_tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$release_tag" dist/runtime/* --repo "$GITHUB_REPOSITORY" --clobber
+            gh release edit "$release_tag" --repo "$GITHUB_REPOSITORY" --notes-file release-notes.md
+          else
+            gh release create "$release_tag" dist/runtime/* \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "Runtime ${release_tag}" \
+              --notes-file release-notes.md \
+              --prerelease=false
+          fi

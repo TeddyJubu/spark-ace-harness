@@ -1,0 +1,14 @@
+{
+  "version": "0.11.19",
+  "targets": {
+    "darwin-arm64": { "asset": "uv-aarch64-apple-darwin.tar.gz", "sha256": "d8f59c38e8c4168ee468d423cd63184be12fa6995a4283d41ee1a14d003c9453" },
+    "win32-x64": {
+      "asset": "uv-x86_64-pc-windows-msvc.zip",
+      "sha256": "1665fc8e37b5d70a134820d6d7891747471a2ac8bc940ee7af0b69fd03b28d61",
+      "wheel": {
+        "url": "https://mirrors.aliyun.com/pypi/packages/d4/43/f374fad7ad94e4a8c47cf09f00d803c76c6cc7f225668c41f4e2fb5de000/uv-0.11.19-py3-none-win_amd64.whl",
+        "sha256": "480fc34a8d0967af6a90b3f99a6e5687cd5c6e29528de96bec04d6e305a59363"
+      }
+    }
+  }
+}

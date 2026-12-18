@@ -1,0 +1,47 @@
+# Regex only protects the Prompt's always-sensitive accounts, credentials and
+# identity values; built-ins also support explicitly personal mobile/email fields.
+# Generic contacts, addresses, organization/property registrations, business IDs,
+# dates and financial values require the contextual model decision.
+version: 2026-12-14.1
+rules:
+- name: contextual_identity_number
+  label: government_id
+  pattern: (?:身份证号?|公民身份号码|证件号(?:码)?)\s*[:：]?\s*(?P<value>\d{17}[0-9Xx]|\d{15})
+  redact_group: value
+  score: 0.997
+- name: passport_number
+  label: government_id
+  pattern: (?:护照号|护照号码)\s*[:：]?\s*(?P<value>[A-Z][A-Z0-9]{7,11})
+  redact_group: value
+  flags:
+  - ignorecase
+  score: 0.96
+- name: unified_social_credit_code
+  label: organization_identifier
+  pattern: (?:统一社会信用代码|社会信用代码)\s*[:：]?\s*(?P<value>[0-9A-HJ-NPQRTUWXY]{18})
+  redact_group: value
+  validator: uscc_checksum
+  flags:
+  - ignorecase
+  score: 0.99
+- name: tax_identifier
+  label: organization_identifier
+  pattern: (?:纳税人识别号|纳税识别号|税号)\s*[:：]?\s*(?P<value>[A-Z0-9-]{8,24})
+  redact_group: value
+  flags:
+  - ignorecase
+  score: 0.96
+- name: financial_account
+  label: financial_account
+  pattern: (?:证券账户|证券账号|基金账号|支付平台账号|支付账号)\s*[:=：]?\s*(?P<value>[A-Za-z0-9@._-]{5,40})
+  redact_group: value
+  flags:
+  - ignorecase
+  score: 0.96
+- name: vehicle_plate
+  label: vehicle_plate
+  pattern: (?:车牌号|车牌)\s*[:：]?\s*(?P<value>[\u4e00-\u9fff][A-Z][A-Z0-9]{5,6})
+  redact_group: value
+  flags:
+  - ignorecase
+  score: 0.97

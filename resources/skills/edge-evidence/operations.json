@@ -1,0 +1,78 @@
+{
+  "version": 1,
+  "script": "scripts/evidence.py",
+  "operations": {
+    "read": {
+      "description": "Read a Word/DOCX, PowerPoint/PPTX, PDF, Excel, CSV, or text source. Each block has a citation locator. Use terms to filter blocks.",
+      "function": "read",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "file": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Source path, e.g. inputs/policy.docx"
+          },
+          "terms": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1
+            },
+            "description": "Only return blocks containing all of these terms."
+          },
+          "offset": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Pass the last next_offset to continue."
+          },
+          "char_offset": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Pass the last next_char_offset to continue within a long block."
+          },
+          "max_chars": {
+            "type": "integer",
+            "minimum": 1000,
+            "maximum": 50000,
+            "description": "Page character budget. Defaults to 8000."
+          }
+        },
+        "required": [
+          "file"
+        ],
+        "additionalProperties": false
+      },
+      "args": [
+        {
+          "parameter": "file",
+          "read": "path"
+        }
+      ],
+      "reads": [
+        "file"
+      ],
+      "writes": [],
+      "dependencies": [],
+      "kwargs": {
+        "terms": {
+          "parameter": "terms",
+          "default": null
+        },
+        "offset": {
+          "parameter": "offset",
+          "default": 0
+        },
+        "char_offset": {
+          "parameter": "char_offset",
+          "default": 0
+        },
+        "max_chars": {
+          "parameter": "max_chars",
+          "default": 8000
+        }
+      },
+      "tool": "op_edge_evidence_read"
+    }
+  }
+}

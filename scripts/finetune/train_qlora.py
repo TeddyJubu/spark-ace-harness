@@ -1,32 +1,19 @@
 #!/usr/bin/env python3
-"""QLoRA SFT for Spark-X2.6-1.7B on a CUDA partner GPU (run when GPU access is available).
+"""QLoRA SFT for Spark-X2.6-1.7B on a CUDA GPU (run by the GPU Owner bot; see README.md).
 
-Dependencies (GPU host): pip install torch transformers peft trl datasets accelerate bitsandbytes
-Base weights: XHToken/Spark-X2.6-1.7B (BF16/FP16 HF-format checkpoint on ModelScope; export to a local
-directory or pass --base <repo-or-path>). Training data: JSONL from build_dataset.py with OpenAI-style
-`messages` + `tools` per line.
+Deps: see requirements.txt (the Spark-X2.6-1.7B model card requires transformers==4.57.1).
+Training data: JSONL from build_dataset.py with OpenAI-style `messages` + `tools` per line;
+TRL renders them with the tokenizer's chat template and (assistant_only_loss) trains only
+the assistant turns, tool calls included.
 
-Example:
   python train_qlora.py --base /models/Spark-X2.6-1.7B --data /tmp/m5-finetune/train.jsonl \
-      --out /tmp/m5-finetune/adapter --epochs 4 --lr 1e-4
-Then merge and quantize:
-  python train_qlora.py --base ... --adapter /tmp/m5-finetune/adapter --merge-to /tmp/m5-finetune/merged
-  python llama.cpp/convert_hf_to_gguf.py /tmp/m5-finetune/merged --outfile spark-ft-f16.gguf
-  ./llama-quantize spark-ft-f16.gguf spark-ft-Q4_K_M.gguf Q4_K_M
+      --out /tmp/m5-finetune/adapter --epochs 4 --lr 1e-4 --grad-accum 2
+  python train_qlora.py --base /models/Spark-X2.6-1.7B --adapter /tmp/m5-finetune/adapter \
+      --merge-to /tmp/m5-finetune/merged
 """
 import argparse
 import json
 from pathlib import Path
-
-
-def load_records(path):
-    records = []
-    for line in Path(path).read_text(encoding="utf-8").splitlines():
-        if not line.strip():
-            continue
-        sample = json.loads(line)
-        records.append({"messages": sample["messages"], "tools": sample.get("tools", [])})
-    return records
 
 
 def main():
@@ -39,7 +26,7 @@ def main():
     parser.add_argument("--epochs", type=float, default=4.0)
     parser.add_argument("--lr", type=float, default=1e-4)
     parser.add_argument("--batch", type=int, default=1)
-    parser.add_argument("--grad-accum", type=int, default=8)
+    parser.add_argument("--grad-accum", type=int, default=2)
     parser.add_argument("--max-seq", type=int, default=4096)
     args = parser.parse_args()
 
@@ -58,6 +45,7 @@ def main():
         print("merged checkpoint written to", args.merge_to)
         return
 
+    from datasets import Dataset
     from peft import LoraConfig
     from trl import SFTConfig, SFTTrainer
 
@@ -66,26 +54,24 @@ def main():
     model = AutoModelForCausalLM.from_pretrained(args.base, quantization_config=quant, device_map="auto", trust_remote_code=True)
     model.config.use_cache = False
 
-    records = load_records(args.data)
-
-    def formatting(example):
-        # Render the trajectory with the tokenizer's chat template; assistant turns carry loss.
-        messages = example["messages"]
-        try:
-            text = tokenizer.apply_chat_template(messages, tools=example.get("tools") or None, tokenize=False, add_generation_prompt=False)
-        except Exception:
-            text = "\n".join(f"<|{m['role']}|>\n{m.get('content') or json.dumps(m.get('tool_calls') or [], ensure_ascii=False)}" for m in messages)
-        return {"text": text}
+    records = []
+    for line in Path(args.data).read_text(encoding="utf-8").splitlines():
+        if line.strip():
+            records.append(json.loads(line))
+    dataset = Dataset.from_list(records)
 
     config = SFTConfig(
         output_dir=args.out, num_train_epochs=args.epochs, per_device_train_batch_size=args.batch,
         gradient_accumulation_steps=args.grad_accum, learning_rate=args.lr, logging_steps=1,
         save_strategy="epoch", bf16=compute_dtype == torch.bfloat16, max_length=args.max_seq,
-        gradient_checkpointing=True, report_to="none", dataset_text_field="text",
+        gradient_checkpointing=True, report_to="none",
+        # Loss on assistant turns only: TRL masks user/tool turns for conversational samples.
+        assistant_only_loss=True,
     )
+    # Spark-X2.6 attention packs q/k/v into fused projections (no separate q_proj/k_proj/v_proj/o_proj).
     lora = LoraConfig(r=16, lora_alpha=32, lora_dropout=0.05, bias="none", task_type="CAUSAL_LM",
-                      target_modules=["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"])
-    trainer = SFTTrainer(model=model, args=config, train_dataset=records, peft_config=lora, processing_class=tokenizer, formatting_func=formatting)
+                      target_modules=["q_k_v_proj", "out_proj", "gate_proj", "up_proj", "down_proj"])
+    trainer = SFTTrainer(model=model, args=config, train_dataset=dataset, peft_config=lora, processing_class=tokenizer)
     trainer.train()
     trainer.save_model(args.out)
     tokenizer.save_pretrained(args.out)

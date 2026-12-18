@@ -1,0 +1,9 @@
+# GPU host dependencies for scripts/finetune/train_qlora.py
+# Spark-X2.6-1.7B's model card requires transformers==4.57.1; trl 1.20 requires transformers>=4.56.2.
+torch>=2.4
+transformers==4.57.1
+peft==0.22.0
+trl==1.20.0
+accelerate==1.16.0
+datasets==5.2.0
+bitsandbytes>=0.44

@@ -14,3 +14,4 @@ resources/bin
 
 __pycache__/
 *.pyc
+scripts/finetune/*.jsonl

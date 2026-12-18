@@ -65,9 +65,10 @@ def digest(evidence, inputs):
 
 
 def xlsx_to_spec(data):
+    """One Markdown spec per worksheet, so a multi-sheet deliverable trains on each sheet."""
     from openpyxl import load_workbook
     wb = load_workbook(io.BytesIO(data), data_only=True)
-    sections = []
+    specs = []
     for ws in wb.worksheets:
         rows = [[("" if cell is None else str(cell)) for cell in row] for row in ws.iter_rows(values_only=True)]
         rows = [row for row in rows if any(cell.strip() for cell in row)]
@@ -76,14 +77,18 @@ def xlsx_to_spec(data):
         width = max(len(row) for row in rows)
         rows = [row + [""] * (width - len(row)) for row in rows]
         header, body = rows[0], rows[1:]
+        # The benchmark's evaluator-only markers must not be trained into the model.
+        body = [row for row in body if not any(("不得提供给被测模型" in c or "业务标准结果参考" in c or "评测专用" in c) for c in row)]
+        if not body:
+            continue
         header = [h.strip() or f"列{i + 1}" for i, h in enumerate(header)]
         lines = [f"## {ws.title}", "", "| " + " | ".join(header) + " |", "| " + " | ".join(["---"] * width) + " |"]
         for row in body:
             cells = [c.replace("|", "\\|").replace("\n", " ") for c in row]
             lines.append("| " + " | ".join(cells) + " |")
-        sections.append("\n".join(lines))
+        specs.append("\n".join(lines))
     wb.close()
-    return "\n\n".join(sections)
+    return specs
 
 
 def docx_to_spec(data):
@@ -102,6 +107,9 @@ def docx_to_spec(data):
             style = block.style.name if block.style is not None else ""
             text = block.text.strip()
             if not text:
+                continue
+            # The benchmark's own evaluator-only markers must not be trained into the model.
+            if "不得提供给被测模型" in text or "业务标准结果参考" in text or "评测专用" in text:
                 continue
             if style.startswith("Heading 1") or style.startswith("Title"):
                 lines.append(f"# {text}")
@@ -130,46 +138,49 @@ def main():
         {"type": "function", "function": {"name": "artifact", "description": "Publish final deliverable files from the workspace.", "parameters": {"type": "object", "properties": {"paths": {"type": "array", "items": {"type": "string"}}}, "required": ["paths"], "additionalProperties": False}}},
     ]
     count = 0
-    for case in cases:
-        if case["id"] in EVAL_HOLDOUT:
-            continue
-        case_dir = f"{suite_prefix}{case['relative_directory']}/"
-        inputs = []
-        for name in case.get("business_inputs", []):
-            member = next((n for n in zf.namelist() if n.startswith(case_dir + "inputs/") and n.endswith("/" + name)), None)
-            if member:
-                inputs.append((name, zf.read(member)))
-        gold_dir = next((n for n in zf.namelist() if GOLD_TOKEN in n and n.endswith(f"参考成果/{case['id']}/")), None)
-        gold = []
-        if gold_dir:
-            for n in zf.namelist():
-                if n.startswith(gold_dir) and not n.endswith("/"):
-                    gold.append((Path(n).name, zf.read(n)))
-        digest_text = digest(evidence, inputs)
-        for output_name, data in gold:
-            suffix = Path(output_name).suffix.lower()
-            if suffix == ".xlsx":
-                tool_name, specs = "skills_op_edge_tables_excel", xlsx_to_spec(data)
-            elif suffix == ".docx":
-                tool_name, specs = "skills_op_edge_word_markdown", [docx_to_spec(data)]
-            else:
-                continue  # pdf/json/md/csv deliverables are not produced by the two spec skills
-            for index, spec in enumerate(specs):
-                output_path = f"output/{output_name}" if len(specs) == 1 else f"output/{Path(output_name).stem}-{index + 1}{suffix}"
-            messages = [
-                {"role": "user", "content": case["query"]},
-                {"role": "assistant", "content": "", "tool_calls": [{"id": "call_read_1", "type": "function", "function": {"name": "skills_op_edge_evidence_read", "arguments": json.dumps({"file": f"inputs/{inputs[0][0]}", "max_chars": 50000} if inputs else {"file": "inputs/", "max_chars": 50000}, ensure_ascii=False)}}]},
-                {"role": "tool", "tool_call_id": "call_read_1", "content": digest_text},
-                {"role": "assistant", "content": "", "tool_calls": [{"id": "call_write_1", "type": "function", "function": {"name": tool_name, "arguments": json.dumps({"spec": spec, "output": output_path}, ensure_ascii=False)}}]},
-                {"role": "tool", "tool_call_id": "call_write_1", "content": json.dumps({"artifacts": [output_path], "sheets": 1, "validation": "Structure and formula checks passed."}, ensure_ascii=False)},
-                {"role": "assistant", "content": "", "tool_calls": [{"id": "call_publish_1", "type": "function", "function": {"name": "artifact", "arguments": json.dumps({"paths": [output_path]}, ensure_ascii=False)}}]},
-                {"role": "tool", "tool_call_id": "call_publish_1", "content": json.dumps({"published": [{"path": output_path}]}, ensure_ascii=False)},
-                {"role": "assistant", "content": f"已根据输入资料完成并发布 `{output_path}`。"},
-            ]
-            sample = {"id": f"{case['id']}::{output_name}", "messages": messages, "tools": tools}
-            with out.open("a", encoding="utf-8") as stream:
-                stream.write(json.dumps(sample, ensure_ascii=False) + "\n")
-            count += 1
+    with out.open("w", encoding="utf-8") as stream:  # truncate: rebuilds must not duplicate samples
+        for case in cases:
+            if case["id"] in EVAL_HOLDOUT:
+                continue
+            case_dir = f"{suite_prefix}{case['relative_directory']}/"
+            inputs = []
+            for name in case.get("business_inputs", []):
+                member = next((n for n in zf.namelist() if n.startswith(case_dir + "inputs/") and n.endswith("/" + name)), None)
+                if member:
+                    inputs.append((name, zf.read(member)))
+            read_arguments = ({"file": f"inputs/{inputs[0][0]}", "max_chars": 50000} if inputs else {"file": "inputs/", "max_chars": 50000})
+            gold_dir = next((n for n in zf.namelist() if GOLD_TOKEN in n and n.endswith(f"参考成果/{case['id']}/")), None)
+            gold = []
+            if gold_dir:
+                for n in zf.namelist():
+                    if n.startswith(gold_dir) and not n.endswith("/"):
+                        gold.append((Path(n).name, zf.read(n)))
+            digest_text = digest(evidence, inputs)
+            for output_name, data in gold:
+                suffix = Path(output_name).suffix.lower()
+                if suffix == ".xlsx":
+                    # One sample per deliverable: all sheets in one spec, written to the real output path.
+                    tool_name, specs = "skills_op_edge_tables_excel", ["\n\n".join(xlsx_to_spec(data))]
+                elif suffix == ".docx":
+                    tool_name, specs = "skills_op_edge_word_markdown", [docx_to_spec(data)]
+                else:
+                    continue  # pdf/json/md/csv deliverables are not produced by the two spec skills
+                for index, spec in enumerate(specs):
+                    output_path = f"output/{output_name}" if len(specs) == 1 else f"output/{Path(output_name).stem}-{index + 1}{suffix}"
+                    messages = [
+                        {"role": "user", "content": case["query"]},
+                        # arguments must be a dict, not a JSON string, for Spark's chat template
+                        {"role": "assistant", "content": "", "tool_calls": [{"id": "call_read_1", "type": "function", "function": {"name": "skills_op_edge_evidence_read", "arguments": read_arguments}}]},
+                        {"role": "tool", "tool_call_id": "call_read_1", "content": digest_text},
+                        {"role": "assistant", "content": "", "tool_calls": [{"id": "call_write_1", "type": "function", "function": {"name": tool_name, "arguments": {"spec": spec, "output": output_path}}}]},
+                        {"role": "tool", "tool_call_id": "call_write_1", "content": json.dumps({"artifacts": [output_path], "sheets": 1, "validation": "Structure and formula checks passed."}, ensure_ascii=False)},
+                        {"role": "assistant", "content": "", "tool_calls": [{"id": "call_publish_1", "type": "function", "function": {"name": "artifact", "arguments": {"paths": [output_path]}}}]},
+                        {"role": "tool", "tool_call_id": "call_publish_1", "content": json.dumps({"published": [{"path": output_path}]}, ensure_ascii=False)},
+                        {"role": "assistant", "content": f"已根据输入资料完成并发布 `{output_path}`。"},
+                    ]
+                    sample = {"id": f"{case['id']}::{output_name}::{index + 1}", "messages": messages, "tools": tools}
+                    stream.write(json.dumps(sample, ensure_ascii=False) + "\n")
+                    count += 1
     print(f"wrote {count} samples to {out}")
 
 

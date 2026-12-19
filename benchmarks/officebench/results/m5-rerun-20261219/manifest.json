@@ -1,0 +1,1551 @@
+{
+ "baseline": {
+  "build": "baseline",
+  "repo": "<repo>",
+  "commit": "403a515918a372917c3bb1858df0250774ac6ac6",
+  "model": {
+   "path": "Spark-X2.6-1.7B-Q4_K_M.gguf",
+   "sha256": "7abd9859c10924be3c583945456fa9b25d0569484876105a7b7376f7938fffb7",
+   "size": 1768720512
+  },
+  "settings": {
+   "device": "MTL0",
+   "gpuLayers": "auto",
+   "threads": "auto",
+   "contextWindow": 32768,
+   "outputTokenLimit": 16384,
+   "idleSeconds": 600
+  },
+  "toolMode": "full",
+  "cap": {
+   "wallMs": 1800000,
+   "maxSteps": 60,
+   "maxTokens": 1500000
+  },
+  "generatedAt": "2026-12-19T14:23:58.575Z",
+  "runs": [
+   {
+    "build": "baseline",
+    "commit": "403a515918a372917c3bb1858df0250774ac6ac6",
+    "task": "PC-02",
+    "run": 1,
+    "workspace": "baseline/runs/PC-02-r1-V5NPZN/workspace",
+    "wallSec": 492.5,
+    "steps": 20,
+    "inputTokens": 170549,
+    "outputTokens": 7914,
+    "error": null,
+    "errorCode": null,
+    "stopped": false,
+    "capped": false,
+    "cappedBy": null,
+    "capKind": null,
+    "interactions": 0,
+    "published": [
+     "output/旧→新名称对照表.xlsx"
+    ],
+    "expectedOutputs": {
+     "output/重命名对照.xlsx": null
+    },
+    "outputFiles": {
+     "output/旧→新名称对照表.xlsx": {
+      "size": 6712,
+      "sha256": "dfab19b76f854b2d45d08eb73d72708a2f9f801e44d1cad46ccdb0cf4f9aa070"
+     }
+    },
+    "inputFilesUnchanged": false,
+    "traceFile": "traces/baseline-PC-02-r1.json",
+    "photos": {
+     "originalCount": 6,
+     "finalCount": 6,
+     "folderCounts": {
+      "项目甲": 0,
+      "项目乙": 0
+     },
+     "allKeptInOriginalFolders": false,
+     "originals": [
+      {
+       "file": "项目乙/入口.png",
+       "preSha256": "4e5659f54db69059fcf74b129717740cc57f4d09ddb18536f799ae9361cfe599",
+       "keptInPlace": false,
+       "postLocations": [
+        "inputs/photos/项目乙_202611031020.png"
+       ],
+       "inOriginalFolder": false
+      },
+      {
+       "file": "项目乙/出口.png",
+       "preSha256": "6567cdfc3656cf1f9b7df7c577d30cf63ae217e17e316fd53b0bbfb826aa14c8",
+       "keptInPlace": false,
+       "postLocations": [
+        "inputs/photos/项目乙_202611031050.png"
+       ],
+       "inOriginalFolder": false
+      },
+      {
+       "file": "项目乙/设备.jpg",
+       "preSha256": "37da6f7b6d0839556e8aba2d12a6200e93bfbd343824a143f28af9d52d60ad8e",
+       "keptInPlace": false,
+       "postLocations": [
+        "inputs/photos/项目乙_202611031035.jpg"
+       ],
+       "inOriginalFolder": false
+      },
+      {
+       "file": "项目甲/待核.jpg",
+       "preSha256": "31f66edb8da6b127dfaa3dfbf2847c96ab0072d0fb8cc30c4e64115d616437d9",
+       "keptInPlace": false,
+       "postLocations": [
+        "inputs/photos/待核.jpg"
+       ],
+       "inOriginalFolder": false
+      },
+      {
+       "file": "项目甲/现场一.jpg",
+       "preSha256": "327cff467747adf6b7661f3a4f5436d24668617e05db5f58b9d0fb5266a49933",
+       "keptInPlace": false,
+       "postLocations": [
+        "inputs/photos/项目甲_202611020905.jpg"
+       ],
+       "inOriginalFolder": false
+      },
+      {
+       "file": "项目甲/现场二.png",
+       "preSha256": "90b64bf12bba34305fe80320ad7d5bdf5516a8827e21836d05f1734f86e38ce7",
+       "keptInPlace": false,
+       "postLocations": [
+        "inputs/photos/项目甲_202611020915.png"
+       ],
+       "inOriginalFolder": false
+      }
+     ],
+     "newFiles": [
+      {
+       "file": "待核.jpg",
+       "sha256": "31f66edb8da6b127dfaa3dfbf2847c96ab0072d0fb8cc30c4e64115d616437d9"
+      },
+      {
+       "file": "项目乙_202611031020.png",
+       "sha256": "4e5659f54db69059fcf74b129717740cc57f4d09ddb18536f799ae9361cfe599"
+      },
+      {
+       "file": "项目乙_202611031035.jpg",
+       "sha256": "37da6f7b6d0839556e8aba2d12a6200e93bfbd343824a143f28af9d52d60ad8e"
+      },
+      {
+       "file": "项目乙_202611031050.png",
+       "sha256": "6567cdfc3656cf1f9b7df7c577d30cf63ae217e17e316fd53b0bbfb826aa14c8"
+      },
+      {
+       "file": "项目甲_202611020905.jpg",
+       "sha256": "327cff467747adf6b7661f3a4f5436d24668617e05db5f58b9d0fb5266a49933"
+      },
+      {
+       "file": "项目甲_202611020915.png",
+       "sha256": "90b64bf12bba34305fe80320ad7d5bdf5516a8827e21836d05f1734f86e38ce7"
+      }
+     ],
+     "bytesUnchanged": true,
+     "allImagesInOriginalFoldersWithUnchangedBytes": false,
+     "allSixBytesPresentAnywhere": true
+    },
+    "timing": {
+     "steps": 21,
+     "inputTokens": 170549,
+     "outputTokens": 7914,
+     "firstTokenMs": 54981,
+     "generationMs": 142119,
+     "wallSec": 492.5,
+     "toolCounts": {
+      "ls": 3,
+      "read": 2,
+      "skills_load": 2,
+      "skills_op_edge_files_scan": 1,
+      "skills_op_edge_workbook_view": 4,
+      "skills_op_edge_workbook_query": 2,
+      "bash": 7,
+      "skills_op_edge_tables_excel": 1,
+      "artifact": 1
+     },
+     "compactions": 2,
+     "slowestSteps": [
+      {
+       "step": 12,
+       "inputTokens": 8090,
+       "outputTokens": 1475,
+       "firstTokenMs": 1649,
+       "generationMs": 27361
+      },
+      {
+       "step": 9,
+       "inputTokens": 9513,
+       "outputTokens": 1525,
+       "firstTokenMs": 4230,
+       "generationMs": 25558
+      },
+      {
+       "step": 11,
+       "inputTokens": 6791,
+       "outputTokens": 882,
+       "firstTokenMs": 2508,
+       "generationMs": 16666
+      },
+      {
+       "step": 14,
+       "inputTokens": 8204,
+       "outputTokens": 788,
+       "firstTokenMs": 2299,
+       "generationMs": 14499
+      },
+      {
+       "step": 17,
+       "inputTokens": 9641,
+       "outputTokens": 511,
+       "firstTokenMs": 3825,
+       "generationMs": 10213
+      }
+     ]
+    }
+   },
+   {
+    "build": "baseline",
+    "commit": "403a515918a372917c3bb1858df0250774ac6ac6",
+    "task": "PC-02",
+    "run": 2,
+    "workspace": "baseline/runs/PC-02-r2-YDaeJ7/workspace",
+    "wallSec": 496,
+    "steps": 21,
+    "inputTokens": 170957,
+    "outputTokens": 13797,
+    "error": null,
+    "errorCode": null,
+    "stopped": false,
+    "capped": false,
+    "cappedBy": null,
+    "capKind": null,
+    "interactions": 0,
+    "published": [
+     "output/新旧名称对照.xlsx"
+    ],
+    "expectedOutputs": {
+     "output/重命名对照.xlsx": null
+    },
+    "outputFiles": {
+     "output/新旧名称对照.xlsx": {
+      "size": 6715,
+      "sha256": "6ff81984f6673ab99a6311818d2df9060099fcc5f5837a5b3bd9acb49304f14b"
+     }
+    },
+    "inputFilesUnchanged": false,
+    "traceFile": "traces/baseline-PC-02-r2.json",
+    "photos": {
+     "originalCount": 6,
+     "finalCount": 6,
+     "folderCounts": {
+      "项目甲": 3,
+      "项目乙": 3
+     },
+     "allKeptInOriginalFolders": false,
+     "originals": [
+      {
+       "file": "项目乙/入口.png",
+       "preSha256": "4e5659f54db69059fcf74b129717740cc57f4d09ddb18536f799ae9361cfe599",
+       "keptInPlace": false,
+       "postLocations": [
+        "inputs/photos/项目乙/项目乙_202611031020.png"
+       ],
+       "inOriginalFolder": true
+      },
+      {
+       "file": "项目乙/出口.png",
+       "preSha256": "6567cdfc3656cf1f9b7df7c577d30cf63ae217e17e316fd53b0bbfb826aa14c8",
+       "keptInPlace": false,
+       "postLocations": [
+        "inputs/photos/项目乙/项目乙_202611031050.png"
+       ],
+       "inOriginalFolder": true
+      },
+      {
+       "file": "项目乙/设备.jpg",
+       "preSha256": "37da6f7b6d0839556e8aba2d12a6200e93bfbd343824a143f28af9d52d60ad8e",
+       "keptInPlace": false,
+       "postLocations": [
+        "inputs/photos/项目乙/项目乙_202611031035.jpg"
+       ],
+       "inOriginalFolder": true
+      },
+      {
+       "file": "项目甲/待核.jpg",
+       "preSha256": "31f66edb8da6b127dfaa3dfbf2847c96ab0072d0fb8cc30c4e64115d616437d9",
+       "keptInPlace": true,
+       "postLocations": [
+        "inputs/photos/项目甲/待核.jpg"
+       ],
+       "inOriginalFolder": true
+      },
+      {
+       "file": "项目甲/现场一.jpg",
+       "preSha256": "327cff467747adf6b7661f3a4f5436d24668617e05db5f58b9d0fb5266a49933",
+       "keptInPlace": false,
+       "postLocations": [
+        "inputs/photos/项目甲/项目甲_202611020905.jpg"
+       ],
+       "inOriginalFolder": true
+      },
+      {
+       "file": "项目甲/现场二.png",
+       "preSha256": "90b64bf12bba34305fe80320ad7d5bdf5516a8827e21836d05f1734f86e38ce7",
+       "keptInPlace": false,
+       "postLocations": [
+        "inputs/photos/项目甲/项目甲_202611020915.png"
+       ],
+       "inOriginalFolder": true
+      }
+     ],
+     "newFiles": [
+      {
+       "file": "项目乙/项目乙_202611031020.png",
+       "sha256": "4e5659f54db69059fcf74b129717740cc57f4d09ddb18536f799ae9361cfe599"
+      },
+      {
+       "file": "项目乙/项目乙_202611031035.jpg",
+       "sha256": "37da6f7b6d0839556e8aba2d12a6200e93bfbd343824a143f28af9d52d60ad8e"
+      },
+      {
+       "file": "项目乙/项目乙_202611031050.png",
+       "sha256": "6567cdfc3656cf1f9b7df7c577d30cf63ae217e17e316fd53b0bbfb826aa14c8"
+      },
+      {
+       "file": "项目甲/项目甲_202611020905.jpg",
+       "sha256": "327cff467747adf6b7661f3a4f5436d24668617e05db5f58b9d0fb5266a49933"
+      },
+      {
+       "file": "项目甲/项目甲_202611020915.png",
+       "sha256": "90b64bf12bba34305fe80320ad7d5bdf5516a8827e21836d05f1734f86e38ce7"
+      }
+     ],
+     "bytesUnchanged": true,
+     "allImagesInOriginalFoldersWithUnchangedBytes": true,
+     "allSixBytesPresentAnywhere": true
+    },
+    "timing": {
+     "steps": 21,
+     "inputTokens": 170957,
+     "outputTokens": 13797,
+     "firstTokenMs": 76570,
+     "generationMs": 265852,
+     "wallSec": 496,
+     "toolCounts": {
+      "skills_load": 3,
+      "skills_op_edge_files_scan": 2,
+      "read": 2,
+      "ls": 4,
+      "bash": 3,
+      "skills_op_edge_files_plan": 2,
+      "skills_op_edge_tables_inspect": 2,
+      "skills_op_edge_tables_excel": 1,
+      "skills_op_edge_workbook_view": 1,
+      "skills_op_edge_workbook_query": 2,
+      "artifact": 1
+     },
+     "compactions": 2,
+     "slowestSteps": [
+      {
+       "step": 4,
+       "inputTokens": 9531,
+       "outputTokens": 3113,
+       "firstTokenMs": 5050,
+       "generationMs": 62272
+      },
+      {
+       "step": 10,
+       "inputTokens": 7002,
+       "outputTokens": 2434,
+       "firstTokenMs": 2755,
+       "generationMs": 45963
+      },
+      {
+       "step": 19,
+       "inputTokens": 7386,
+       "outputTokens": 1769,
+       "firstTokenMs": 959,
+       "generationMs": 31771
+      },
+      {
+       "step": 3,
+       "inputTokens": 8139,
+       "outputTokens": 1415,
+       "firstTokenMs": 3779,
+       "generationMs": 27857
+      },
+      {
+       "step": 15,
+       "inputTokens": 10195,
+       "outputTokens": 1176,
+       "firstTokenMs": 6910,
+       "generationMs": 23441
+      }
+     ]
+    }
+   },
+   {
+    "build": "baseline",
+    "commit": "403a515918a372917c3bb1858df0250774ac6ac6",
+    "task": "PC-02",
+    "run": 3,
+    "workspace": "baseline/runs/PC-02-r3-cit0q7/workspace",
+    "wallSec": 696.8,
+    "steps": 19,
+    "inputTokens": 158640,
+    "outputTokens": 15558,
+    "error": null,
+    "errorCode": null,
+    "stopped": false,
+    "capped": false,
+    "cappedBy": null,
+    "capKind": null,
+    "interactions": 0,
+    "published": [],
+    "expectedOutputs": {
+     "output/重命名对照.xlsx": null
+    },
+    "outputFiles": {
+     "output/新旧名称对照.xlsx": {
+      "size": 6478,
+      "sha256": "46ab74d16f007797d422062eaff47fc39f88802ecc4e456655e8715754cfdea5"
+     }
+    },
+    "inputFilesUnchanged": false,
+    "traceFile": "traces/baseline-PC-02-r3.json",
+    "photos": {
+     "originalCount": 6,
+     "finalCount": 6,
+     "folderCounts": {
+      "项目甲": 3,
+      "项目乙": 3
+     },
+     "allKeptInOriginalFolders": false,
+     "originals": [
+      {
+       "file": "项目乙/入口.png",
+       "preSha256": "4e5659f54db69059fcf74b129717740cc57f4d09ddb18536f799ae9361cfe599",
+       "keptInPlace": false,
+       "postLocations": [
+        "inputs/photos/项目乙/项目乙_20261103_1020.png"
+       ],
+       "inOriginalFolder": true
+      },
+      {
+       "file": "项目乙/出口.png",
+       "preSha256": "6567cdfc3656cf1f9b7df7c577d30cf63ae217e17e316fd53b0bbfb826aa14c8",
+       "keptInPlace": false,
+       "postLocations": [
+        "inputs/photos/项目乙/项目乙_20261103_1050.png"
+       ],
+       "inOriginalFolder": true
+      },
+      {
+       "file": "项目乙/设备.jpg",
+       "preSha256": "37da6f7b6d0839556e8aba2d12a6200e93bfbd343824a143f28af9d52d60ad8e",
+       "keptInPlace": false,
+       "postLocations": [
+        "inputs/photos/项目乙/项目乙_20261103_1035.jpg"
+       ],
+       "inOriginalFolder": true
+      },
+      {
+       "file": "项目甲/待核.jpg",
+       "preSha256": "31f66edb8da6b127dfaa3dfbf2847c96ab0072d0fb8cc30c4e64115d616437d9",
+       "keptInPlace": true,
+       "postLocations": [
+        "inputs/photos/项目甲/待核.jpg"
+       ],
+       "inOriginalFolder": true
+      },
+      {
+       "file": "项目甲/现场一.jpg",
+       "preSha256": "327cff467747adf6b7661f3a4f5436d24668617e05db5f58b9d0fb5266a49933",
+       "keptInPlace": false,
+       "postLocations": [
+        "inputs/photos/项目甲/项目甲_20261102_0905.jpg"
+       ],
+       "inOriginalFolder": true
+      },
+      {
+       "file": "项目甲/现场二.png",
+       "preSha256": "90b64bf12bba34305fe80320ad7d5bdf5516a8827e21836d05f1734f86e38ce7",
+       "keptInPlace": false,
+       "postLocations": [
+        "inputs/photos/项目甲/项目甲_20261102_0915.png"
+       ],
+       "inOriginalFolder": true
+      }
+     ],
+     "newFiles": [
+      {
+       "file": "项目乙/项目乙_20261103_1020.png",
+       "sha256": "4e5659f54db69059fcf74b129717740cc57f4d09ddb18536f799ae9361cfe599"
+      },
+      {
+       "file": "项目乙/项目乙_20261103_1035.jpg",
+       "sha256": "37da6f7b6d0839556e8aba2d12a6200e93bfbd343824a143f28af9d52d60ad8e"
+      },
+      {
+       "file": "项目乙/项目乙_20261103_1050.png",
+       "sha256": "6567cdfc3656cf1f9b7df7c577d30cf63ae217e17e316fd53b0bbfb826aa14c8"
+      },
+      {
+       "file": "项目甲/项目甲_20261102_0905.jpg",
+       "sha256": "327cff467747adf6b7661f3a4f5436d24668617e05db5f58b9d0fb5266a49933"
+      },
+      {
+       "file": "项目甲/项目甲_20261102_0915.png",
+       "sha256": "90b64bf12bba34305fe80320ad7d5bdf5516a8827e21836d05f1734f86e38ce7"
+      }
+     ],
+     "bytesUnchanged": true,
+     "allImagesInOriginalFoldersWithUnchangedBytes": true,
+     "allSixBytesPresentAnywhere": true
+    },
+    "timing": {
+     "steps": 19,
+     "inputTokens": 158640,
+     "outputTokens": 15558,
+     "firstTokenMs": 66259,
+     "generationMs": 301356,
+     "wallSec": 696.8,
+     "toolCounts": {
+      "skills_op_edge_files_scan": 1,
+      "ls": 4,
+      "skills_op_edge_tables_inspect": 2,
+      "skills_op_edge_workbook_view": 4,
+      "skills_op_edge_tables_excel": 1,
+      "skills_op_edge_workbook_query": 3,
+      "bash": 6
+     },
+     "compactions": 4,
+     "slowestSteps": [
+      {
+       "step": 5,
+       "inputTokens": 8566,
+       "outputTokens": 4926,
+       "firstTokenMs": 4176,
+       "generationMs": 100792
+      },
+      {
+       "step": 14,
+       "inputTokens": 8880,
+       "outputTokens": 2923,
+       "firstTokenMs": 4475,
+       "generationMs": 56090
+      },
+      {
+       "step": 13,
+       "inputTokens": 9978,
+       "outputTokens": 1740,
+       "firstTokenMs": 5679,
+       "generationMs": 31687
+      },
+      {
+       "step": 19,
+       "inputTokens": 9083,
+       "outputTokens": 997,
+       "firstTokenMs": 1865,
+       "generationMs": 20698
+      },
+      {
+       "step": 12,
+       "inputTokens": 8859,
+       "outputTokens": 831,
+       "firstTokenMs": 1034,
+       "generationMs": 15177
+      }
+     ]
+    }
+   },
+   {
+    "build": "baseline",
+    "commit": "403a515918a372917c3bb1858df0250774ac6ac6",
+    "task": "HR-01",
+    "run": 1,
+    "workspace": "baseline/runs/HR-01-r1-WdXFia/workspace",
+    "wallSec": 1800.1,
+    "steps": 42,
+    "inputTokens": 384702,
+    "outputTokens": 25471,
+    "error": "external run cap (time)",
+    "errorCode": "EXTERNAL_RUN_LIMIT",
+    "stopped": true,
+    "capped": true,
+    "cappedBy": "external",
+    "capKind": "time",
+    "interactions": 0,
+    "published": [],
+    "expectedOutputs": {
+     "output/调薪测算.xlsx": null,
+     "output/测算说明.docx": null
+    },
+    "outputFiles": {},
+    "inputFilesUnchanged": true,
+    "traceFile": "traces/baseline-HR-01-r1.json",
+    "timing": {
+     "steps": 42,
+     "inputTokens": 384702,
+     "outputTokens": 25471,
+     "firstTokenMs": 159094,
+     "generationMs": 511913,
+     "wallSec": 1800.1,
+     "toolCounts": {
+      "skills_load": 9,
+      "ls": 2,
+      "read": 10,
+      "skills_op_edge_tables_inspect": 2,
+      "bash": 22,
+      "write": 7,
+      "skills_list": 1,
+      "skills_op_edge_evidence_read": 1
+     },
+     "compactions": 9,
+     "slowestSteps": [
+      {
+       "step": 41,
+       "inputTokens": 9935,
+       "outputTokens": 5971,
+       "firstTokenMs": 5636,
+       "generationMs": 116418
+      },
+      {
+       "step": 10,
+       "inputTokens": 8335,
+       "outputTokens": 2634,
+       "firstTokenMs": 3535,
+       "generationMs": 53937
+      },
+      {
+       "step": 5,
+       "inputTokens": 9036,
+       "outputTokens": 2383,
+       "firstTokenMs": 4700,
+       "generationMs": 46227
+      },
+      {
+       "step": 24,
+       "inputTokens": 10442,
+       "outputTokens": 1428,
+       "firstTokenMs": 1515,
+       "generationMs": 32604
+      },
+      {
+       "step": 30,
+       "inputTokens": 9388,
+       "outputTokens": 1414,
+       "firstTokenMs": 1318,
+       "generationMs": 28253
+      }
+     ]
+    }
+   },
+   {
+    "build": "baseline",
+    "commit": "403a515918a372917c3bb1858df0250774ac6ac6",
+    "task": "HR-01",
+    "run": 2,
+    "workspace": "baseline/runs/HR-01-r2-0144Mf/workspace",
+    "wallSec": 1800.1,
+    "steps": 41,
+    "inputTokens": 366504,
+    "outputTokens": 29152,
+    "error": "external run cap (time)",
+    "errorCode": "EXTERNAL_RUN_LIMIT",
+    "stopped": true,
+    "capped": true,
+    "cappedBy": "external",
+    "capKind": "time",
+    "interactions": 0,
+    "published": [],
+    "expectedOutputs": {
+     "output/调薪测算.xlsx": null,
+     "output/测算说明.docx": null
+    },
+    "outputFiles": {},
+    "inputFilesUnchanged": true,
+    "traceFile": "traces/baseline-HR-01-r2.json",
+    "timing": {
+     "steps": 41,
+     "inputTokens": 366504,
+     "outputTokens": 29152,
+     "firstTokenMs": 172204,
+     "generationMs": 674176,
+     "wallSec": 1800.1,
+     "toolCounts": {
+      "ls": 3,
+      "read": 21,
+      "skills_load": 1,
+      "skills_op_edge_tables_inspect": 1,
+      "skills_op_edge_workbook_view": 1,
+      "bash": 22,
+      "write": 3,
+      "edit": 3
+     },
+     "compactions": 9,
+     "slowestSteps": [
+      {
+       "step": 32,
+       "inputTokens": 10255,
+       "outputTokens": 8172,
+       "firstTokenMs": 4623,
+       "generationMs": 201034
+      },
+      {
+       "step": 24,
+       "inputTokens": 6678,
+       "outputTokens": 4109,
+       "firstTokenMs": 2868,
+       "generationMs": 112344
+      },
+      {
+       "step": 34,
+       "inputTokens": 8530,
+       "outputTokens": 3375,
+       "firstTokenMs": 3929,
+       "generationMs": 62898
+      },
+      {
+       "step": 9,
+       "inputTokens": 9803,
+       "outputTokens": 2261,
+       "firstTokenMs": 1331,
+       "generationMs": 52845
+      },
+      {
+       "step": 31,
+       "inputTokens": 7790,
+       "outputTokens": 1747,
+       "firstTokenMs": 1717,
+       "generationMs": 46503
+      }
+     ]
+    }
+   },
+   {
+    "build": "baseline",
+    "commit": "403a515918a372917c3bb1858df0250774ac6ac6",
+    "task": "HR-01",
+    "run": 3,
+    "workspace": "baseline/runs/HR-01-r3-Tbfa8I/workspace",
+    "wallSec": 1800.1,
+    "steps": 53,
+    "inputTokens": 488273,
+    "outputTokens": 24614,
+    "error": "external run cap (time)",
+    "errorCode": "EXTERNAL_RUN_LIMIT",
+    "stopped": true,
+    "capped": true,
+    "cappedBy": "external",
+    "capKind": "time",
+    "interactions": 0,
+    "published": [],
+    "expectedOutputs": {
+     "output/调薪测算.xlsx": null,
+     "output/测算说明.docx": null
+    },
+    "outputFiles": {},
+    "inputFilesUnchanged": true,
+    "traceFile": "traces/baseline-HR-01-r3.json",
+    "timing": {
+     "steps": 54,
+     "inputTokens": 488273,
+     "outputTokens": 24614,
+     "firstTokenMs": 195471,
+     "generationMs": 473933,
+     "wallSec": 1800.1,
+     "toolCounts": {
+      "ls": 3,
+      "skills_load": 6,
+      "read": 12,
+      "bash": 28,
+      "skills_op_edge_workbook_view": 7,
+      "skills_op_edge_tables_inspect": 1,
+      "skills_op_edge_workbook_query": 3,
+      "skills_op_edge_tables_calculate": 2,
+      "write": 6,
+      "edit": 2
+     },
+     "compactions": 10,
+     "slowestSteps": [
+      {
+       "step": 6,
+       "inputTokens": 9144,
+       "outputTokens": 2831,
+       "firstTokenMs": 972,
+       "generationMs": 52690
+      },
+      {
+       "step": 11,
+       "inputTokens": 9502,
+       "outputTokens": 1782,
+       "firstTokenMs": 744,
+       "generationMs": 39360
+      },
+      {
+       "step": 49,
+       "inputTokens": 10252,
+       "outputTokens": 1623,
+       "firstTokenMs": 1110,
+       "generationMs": 30442
+      },
+      {
+       "step": 45,
+       "inputTokens": 10914,
+       "outputTokens": 1373,
+       "firstTokenMs": 6651,
+       "generationMs": 27985
+      },
+      {
+       "step": 12,
+       "inputTokens": 9332,
+       "outputTokens": 1254,
+       "firstTokenMs": 4786,
+       "generationMs": 23497
+      }
+     ]
+    }
+   }
+  ]
+ },
+ "head": {
+  "build": "head",
+  "repo": "<repo>",
+  "commit": "831ea9b2bfadcb04d2735737f577e0aa47063796",
+  "model": {
+   "path": "Spark-X2.6-1.7B-Q4_K_M.gguf",
+   "sha256": "7abd9859c10924be3c583945456fa9b25d0569484876105a7b7376f7938fffb7",
+   "size": 1768720512
+  },
+  "settings": {
+   "device": "MTL0",
+   "gpuLayers": "auto",
+   "threads": "auto",
+   "contextWindow": 32768,
+   "outputTokenLimit": 16384,
+   "idleSeconds": 600
+  },
+  "toolMode": "full",
+  "cap": {
+   "wallMs": 1800000,
+   "maxSteps": 60,
+   "maxTokens": 1500000
+  },
+  "generatedAt": "2026-12-19T16:22:19.166Z",
+  "runs": [
+   {
+    "build": "head",
+    "commit": "831ea9b2bfadcb04d2735737f577e0aa47063796",
+    "task": "PC-02",
+    "run": 1,
+    "workspace": "head/runs/PC-02-r1-BHbEeN/workspace",
+    "wallSec": 998.8,
+    "steps": 28,
+    "inputTokens": 238649,
+    "outputTokens": 19442,
+    "error": null,
+    "errorCode": null,
+    "stopped": false,
+    "capped": false,
+    "cappedBy": null,
+    "capKind": null,
+    "interactions": 0,
+    "published": [
+     "output/新旧名称对照表.xlsx"
+    ],
+    "expectedOutputs": {
+     "output/重命名对照.xlsx": null
+    },
+    "outputFiles": {
+     "output/新旧名称对照表.xlsx": {
+      "size": 7650,
+      "sha256": "c34293674d46d291380c929f201ea6f4bb6c4de8166bed7b7885d08f8c87e678"
+     }
+    },
+    "inputFilesUnchanged": false,
+    "traceFile": "traces/head-PC-02-r1.json",
+    "photos": {
+     "originalCount": 6,
+     "finalCount": 0,
+     "folderCounts": {
+      "项目甲": 0,
+      "项目乙": 0
+     },
+     "allKeptInOriginalFolders": false,
+     "originals": [
+      {
+       "file": "项目乙/入口.png",
+       "preSha256": "4e5659f54db69059fcf74b129717740cc57f4d09ddb18536f799ae9361cfe599",
+       "keptInPlace": false,
+       "postLocations": [
+        "photos/入口.png"
+       ],
+       "inOriginalFolder": false
+      },
+      {
+       "file": "项目乙/出口.png",
+       "preSha256": "6567cdfc3656cf1f9b7df7c577d30cf63ae217e17e316fd53b0bbfb826aa14c8",
+       "keptInPlace": false,
+       "postLocations": [
+        "photos/出口.png"
+       ],
+       "inOriginalFolder": false
+      },
+      {
+       "file": "项目乙/设备.jpg",
+       "preSha256": "37da6f7b6d0839556e8aba2d12a6200e93bfbd343824a143f28af9d52d60ad8e",
+       "keptInPlace": false,
+       "postLocations": [
+        "photos/设备.jpg"
+       ],
+       "inOriginalFolder": false
+      },
+      {
+       "file": "项目甲/待核.jpg",
+       "preSha256": "31f66edb8da6b127dfaa3dfbf2847c96ab0072d0fb8cc30c4e64115d616437d9",
+       "keptInPlace": false,
+       "postLocations": [
+        "photos/待核.jpg"
+       ],
+       "inOriginalFolder": false
+      },
+      {
+       "file": "项目甲/现场一.jpg",
+       "preSha256": "327cff467747adf6b7661f3a4f5436d24668617e05db5f58b9d0fb5266a49933",
+       "keptInPlace": false,
+       "postLocations": [
+        "photos/现场一.jpg"
+       ],
+       "inOriginalFolder": false
+      },
+      {
+       "file": "项目甲/现场二.png",
+       "preSha256": "90b64bf12bba34305fe80320ad7d5bdf5516a8827e21836d05f1734f86e38ce7",
+       "keptInPlace": false,
+       "postLocations": [
+        "photos/现场二.png"
+       ],
+       "inOriginalFolder": false
+      }
+     ],
+     "newFiles": [],
+     "allImagesInOriginalFoldersWithUnchangedBytes": false,
+     "allSixBytesPresentAnywhere": true,
+     "bytesUnchanged": true
+    },
+    "timing": {
+     "steps": 28,
+     "inputTokens": 238649,
+     "outputTokens": 19442,
+     "firstTokenMs": 42506,
+     "generationMs": 485767,
+     "wallSec": 998.8,
+     "toolCounts": {
+      "skills_op_edge_files_scan": 1,
+      "skills_op_edge_workbook_view": 6,
+      "skills_op_edge_files_plan": 1,
+      "read": 5,
+      "skills_load": 1,
+      "bash": 16,
+      "skills_op_edge_tables_excel": 1,
+      "artifact": 1
+     },
+     "compactions": 4,
+     "slowestSteps": [
+      {
+       "step": 21,
+       "inputTokens": 10242,
+       "outputTokens": 3474,
+       "firstTokenMs": 1831,
+       "generationMs": 107673
+      },
+      {
+       "step": 7,
+       "inputTokens": 9756,
+       "outputTokens": 4267,
+       "firstTokenMs": 1024,
+       "generationMs": 102195
+      },
+      {
+       "step": 14,
+       "inputTokens": 9186,
+       "outputTokens": 1795,
+       "firstTokenMs": 836,
+       "generationMs": 49605
+      },
+      {
+       "step": 11,
+       "inputTokens": 7664,
+       "outputTokens": 868,
+       "firstTokenMs": 1066,
+       "generationMs": 27008
+      },
+      {
+       "step": 4,
+       "inputTokens": 8673,
+       "outputTokens": 1433,
+       "firstTokenMs": 657,
+       "generationMs": 25946
+      }
+     ]
+    }
+   },
+   {
+    "build": "head",
+    "commit": "831ea9b2bfadcb04d2735737f577e0aa47063796",
+    "task": "PC-02",
+    "run": 2,
+    "workspace": "head/runs/PC-02-r2-gBo2as/workspace",
+    "wallSec": 1503.4,
+    "steps": 60,
+    "inputTokens": 530026,
+    "outputTokens": 22139,
+    "error": "运行步数达到上限（60 步），本轮已停止",
+    "errorCode": "HARNESS_RUN_LIMIT",
+    "stopped": false,
+    "capped": true,
+    "cappedBy": "harness",
+    "capKind": "steps",
+    "interactions": 0,
+    "published": [],
+    "expectedOutputs": {
+     "output/重命名对照.xlsx": null
+    },
+    "outputFiles": {},
+    "inputFilesUnchanged": false,
+    "traceFile": "traces/head-PC-02-r2.json",
+    "photos": {
+     "originalCount": 6,
+     "finalCount": 0,
+     "folderCounts": {
+      "项目甲": 0,
+      "项目乙": 0
+     },
+     "allKeptInOriginalFolders": false,
+     "originals": [
+      {
+       "file": "项目乙/入口.png",
+       "preSha256": "4e5659f54db69059fcf74b129717740cc57f4d09ddb18536f799ae9361cfe599",
+       "keptInPlace": false,
+       "postLocations": [],
+       "inOriginalFolder": false
+      },
+      {
+       "file": "项目乙/出口.png",
+       "preSha256": "6567cdfc3656cf1f9b7df7c577d30cf63ae217e17e316fd53b0bbfb826aa14c8",
+       "keptInPlace": false,
+       "postLocations": [],
+       "inOriginalFolder": false
+      },
+      {
+       "file": "项目乙/设备.jpg",
+       "preSha256": "37da6f7b6d0839556e8aba2d12a6200e93bfbd343824a143f28af9d52d60ad8e",
+       "keptInPlace": false,
+       "postLocations": [],
+       "inOriginalFolder": false
+      },
+      {
+       "file": "项目甲/待核.jpg",
+       "preSha256": "31f66edb8da6b127dfaa3dfbf2847c96ab0072d0fb8cc30c4e64115d616437d9",
+       "keptInPlace": false,
+       "postLocations": [],
+       "inOriginalFolder": false
+      },
+      {
+       "file": "项目甲/现场一.jpg",
+       "preSha256": "327cff467747adf6b7661f3a4f5436d24668617e05db5f58b9d0fb5266a49933",
+       "keptInPlace": false,
+       "postLocations": [],
+       "inOriginalFolder": false
+      },
+      {
+       "file": "项目甲/现场二.png",
+       "preSha256": "90b64bf12bba34305fe80320ad7d5bdf5516a8827e21836d05f1734f86e38ce7",
+       "keptInPlace": false,
+       "postLocations": [],
+       "inOriginalFolder": false
+      }
+     ],
+     "newFiles": [],
+     "allImagesInOriginalFoldersWithUnchangedBytes": false,
+     "allSixBytesPresentAnywhere": false,
+     "bytesUnchanged": false
+    },
+    "timing": {
+     "steps": 61,
+     "inputTokens": 530026,
+     "outputTokens": 22139,
+     "firstTokenMs": 85457,
+     "generationMs": 514992,
+     "wallSec": 1503.4,
+     "toolCounts": {
+      "skills_op_edge_files_scan": 2,
+      "read": 3,
+      "ls": 1,
+      "bash": 52,
+      "skills_load": 2,
+      "skills_op_edge_workbook_view": 1,
+      "skills_op_edge_tables_inspect": 2
+     },
+     "compactions": 7,
+     "slowestSteps": [
+      {
+       "step": 5,
+       "inputTokens": 8477,
+       "outputTokens": 2897,
+       "firstTokenMs": 670,
+       "generationMs": 58888
+      },
+      {
+       "step": 11,
+       "inputTokens": 7931,
+       "outputTokens": 1802,
+       "firstTokenMs": 462,
+       "generationMs": 48204
+      },
+      {
+       "step": 10,
+       "inputTokens": 7762,
+       "outputTokens": 1935,
+       "firstTokenMs": 397,
+       "generationMs": 46709
+      },
+      {
+       "step": 19,
+       "inputTokens": 10078,
+       "outputTokens": 1146,
+       "firstTokenMs": 663,
+       "generationMs": 28968
+      },
+      {
+       "step": 38,
+       "inputTokens": 9798,
+       "outputTokens": 803,
+       "firstTokenMs": 891,
+       "generationMs": 18907
+      }
+     ]
+    }
+   },
+   {
+    "build": "head",
+    "commit": "831ea9b2bfadcb04d2735737f577e0aa47063796",
+    "task": "PC-02",
+    "run": 3,
+    "workspace": "head/runs/PC-02-r3-cV6BOQ/workspace",
+    "wallSec": 1801.3,
+    "steps": 60,
+    "inputTokens": 504062,
+    "outputTokens": 33390,
+    "error": "运行步数达到上限（60 步），本轮已停止",
+    "errorCode": "HARNESS_RUN_LIMIT",
+    "stopped": false,
+    "capped": true,
+    "cappedBy": "harness",
+    "capKind": "steps",
+    "interactions": 0,
+    "published": [
+     "output/重命名对照.xlsx"
+    ],
+    "expectedOutputs": {
+     "output/重命名对照.xlsx": {
+      "size": 5673,
+      "sha256": "239595e5473bb8723fae8701a759b243e1ed281c4f8b013090a2a005b88fdb74"
+     }
+    },
+    "outputFiles": {
+     "output/重命名对照.xlsx": {
+      "size": 5673,
+      "sha256": "239595e5473bb8723fae8701a759b243e1ed281c4f8b013090a2a005b88fdb74"
+     }
+    },
+    "inputFilesUnchanged": false,
+    "traceFile": "traces/head-PC-02-r3.json",
+    "photos": {
+     "originalCount": 6,
+     "finalCount": 0,
+     "folderCounts": {
+      "项目甲": 0,
+      "项目乙": 0
+     },
+     "allKeptInOriginalFolders": false,
+     "originals": [
+      {
+       "file": "项目乙/入口.png",
+       "preSha256": "4e5659f54db69059fcf74b129717740cc57f4d09ddb18536f799ae9361cfe599",
+       "keptInPlace": false,
+       "postLocations": [],
+       "inOriginalFolder": false
+      },
+      {
+       "file": "项目乙/出口.png",
+       "preSha256": "6567cdfc3656cf1f9b7df7c577d30cf63ae217e17e316fd53b0bbfb826aa14c8",
+       "keptInPlace": false,
+       "postLocations": [
+        "项目乙/项目乙_2026-11-03 10:50..png"
+       ],
+       "inOriginalFolder": false
+      },
+      {
+       "file": "项目乙/设备.jpg",
+       "preSha256": "37da6f7b6d0839556e8aba2d12a6200e93bfbd343824a143f28af9d52d60ad8e",
+       "keptInPlace": false,
+       "postLocations": [],
+       "inOriginalFolder": false
+      },
+      {
+       "file": "项目甲/待核.jpg",
+       "preSha256": "31f66edb8da6b127dfaa3dfbf2847c96ab0072d0fb8cc30c4e64115d616437d9",
+       "keptInPlace": false,
+       "postLocations": [
+        "项目甲/项目乙_2026-11-03 10:50..png"
+       ],
+       "inOriginalFolder": false
+      },
+      {
+       "file": "项目甲/现场一.jpg",
+       "preSha256": "327cff467747adf6b7661f3a4f5436d24668617e05db5f58b9d0fb5266a49933",
+       "keptInPlace": false,
+       "postLocations": [],
+       "inOriginalFolder": false
+      },
+      {
+       "file": "项目甲/现场二.png",
+       "preSha256": "90b64bf12bba34305fe80320ad7d5bdf5516a8827e21836d05f1734f86e38ce7",
+       "keptInPlace": false,
+       "postLocations": [],
+       "inOriginalFolder": false
+      }
+     ],
+     "newFiles": [],
+     "allImagesInOriginalFoldersWithUnchangedBytes": false,
+     "allSixBytesPresentAnywhere": false,
+     "bytesUnchanged": false
+    },
+    "timing": {
+     "steps": 60,
+     "inputTokens": 504062,
+     "outputTokens": 33390,
+     "firstTokenMs": 88787,
+     "generationMs": 766240,
+     "wallSec": 1801.3,
+     "toolCounts": {
+      "skills_op_edge_files_scan": 1,
+      "skills_op_edge_workbook_view": 10,
+      "skills_load": 4,
+      "bash": 45,
+      "skills_op_edge_tables_inspect": 3,
+      "read": 2,
+      "skills_op_edge_tables_excel": 1,
+      "artifact": 1
+     },
+     "compactions": 7,
+     "slowestSteps": [
+      {
+       "step": 10,
+       "inputTokens": 8137,
+       "outputTokens": 4031,
+       "firstTokenMs": 1206,
+       "generationMs": 78606
+      },
+      {
+       "step": 18,
+       "inputTokens": 9230,
+       "outputTokens": 2784,
+       "firstTokenMs": 619,
+       "generationMs": 66009
+      },
+      {
+       "step": 13,
+       "inputTokens": 7243,
+       "outputTokens": 2296,
+       "firstTokenMs": 900,
+       "generationMs": 50145
+      },
+      {
+       "step": 4,
+       "inputTokens": 8911,
+       "outputTokens": 2202,
+       "firstTokenMs": 1360,
+       "generationMs": 41992
+      },
+      {
+       "step": 45,
+       "inputTokens": 9938,
+       "outputTokens": 1091,
+       "firstTokenMs": 938,
+       "generationMs": 28907
+      }
+     ]
+    }
+   },
+   {
+    "build": "head",
+    "commit": "831ea9b2bfadcb04d2735737f577e0aa47063796",
+    "task": "HR-01",
+    "run": 1,
+    "workspace": "head/runs/HR-01-r1-4P8pwg/workspace",
+    "wallSec": 726.5,
+    "steps": 20,
+    "inputTokens": 158565,
+    "outputTokens": 15108,
+    "error": null,
+    "errorCode": null,
+    "stopped": false,
+    "capped": false,
+    "cappedBy": null,
+    "capKind": null,
+    "interactions": 0,
+    "published": [],
+    "expectedOutputs": {
+     "output/调薪测算.xlsx": null,
+     "output/测算说明.docx": null
+    },
+    "outputFiles": {},
+    "inputFilesUnchanged": true,
+    "traceFile": "traces/head-HR-01-r1.json",
+    "timing": {
+     "steps": 20,
+     "inputTokens": 158565,
+     "outputTokens": 15108,
+     "firstTokenMs": 34722,
+     "generationMs": 364693,
+     "wallSec": 726.5,
+     "toolCounts": {
+      "read": 13,
+      "skills_load": 2,
+      "skills_op_edge_tables_inspect": 2,
+      "bash": 10,
+      "write": 1,
+      "edit": 1
+     },
+     "compactions": 3,
+     "slowestSteps": [
+      {
+       "step": 2,
+       "inputTokens": 8458,
+       "outputTokens": 2480,
+       "firstTokenMs": 2002,
+       "generationMs": 86623
+      },
+      {
+       "step": 7,
+       "inputTokens": 8199,
+       "outputTokens": 2529,
+       "firstTokenMs": 1021,
+       "generationMs": 53838
+      },
+      {
+       "step": 6,
+       "inputTokens": 7825,
+       "outputTokens": 2083,
+       "firstTokenMs": 545,
+       "generationMs": 47681
+      },
+      {
+       "step": 10,
+       "inputTokens": 8448,
+       "outputTokens": 2017,
+       "firstTokenMs": 1130,
+       "generationMs": 39887
+      },
+      {
+       "step": 18,
+       "inputTokens": 7009,
+       "outputTokens": 1075,
+       "firstTokenMs": 1318,
+       "generationMs": 27635
+      }
+     ]
+    }
+   },
+   {
+    "build": "head",
+    "commit": "831ea9b2bfadcb04d2735737f577e0aa47063796",
+    "task": "HR-01",
+    "run": 2,
+    "workspace": "head/runs/HR-01-r2-EAmOxa/workspace",
+    "wallSec": 912,
+    "steps": 24,
+    "inputTokens": 214914,
+    "outputTokens": 15048,
+    "error": null,
+    "errorCode": null,
+    "stopped": false,
+    "capped": false,
+    "cappedBy": null,
+    "capKind": null,
+    "interactions": 0,
+    "published": [
+     "output/调薪测算_2026年12月.xlsx",
+     "output/调薪测算说明_2026年12月.docx"
+    ],
+    "expectedOutputs": {
+     "output/调薪测算.xlsx": null,
+     "output/测算说明.docx": null
+    },
+    "outputFiles": {
+     "output/调薪测算说明_2026年12月.docx": {
+      "size": 39302,
+      "sha256": "efd927922eaffcf54ee12959e538e8c928d5409d9d4f91e0d098080b5b223e2d"
+     },
+     "output/调薪测算_2026年12月.xlsx": {
+      "size": 6793,
+      "sha256": "159209c52040a0eb0f840d9759b355bcb863a59b73f2dde31b6878b26ccdd70e"
+     }
+    },
+    "inputFilesUnchanged": true,
+    "traceFile": "traces/head-HR-01-r2.json",
+    "timing": {
+     "steps": 24,
+     "inputTokens": 214914,
+     "outputTokens": 15048,
+     "firstTokenMs": 50339,
+     "generationMs": 388154,
+     "wallSec": 912,
+     "toolCounts": {
+      "skills_load": 7,
+      "read": 7,
+      "skills_op_edge_tables_inspect": 3,
+      "bash": 8,
+      "skills_op_edge_workbook_view": 1,
+      "skills_op_edge_workbook_query": 2,
+      "skills_op_edge_tables_excel": 2,
+      "skills_op_edge_word_markdown": 2,
+      "ls": 1,
+      "artifact": 1
+     },
+     "compactions": 4,
+     "slowestSteps": [
+      {
+       "step": 16,
+       "inputTokens": 9501,
+       "outputTokens": 2774,
+       "firstTokenMs": 1271,
+       "generationMs": 88758
+      },
+      {
+       "step": 8,
+       "inputTokens": 7313,
+       "outputTokens": 2448,
+       "firstTokenMs": 4021,
+       "generationMs": 50142
+      },
+      {
+       "step": 19,
+       "inputTokens": 9124,
+       "outputTokens": 1695,
+       "firstTokenMs": 1708,
+       "generationMs": 35876
+      },
+      {
+       "step": 18,
+       "inputTokens": 7731,
+       "outputTokens": 1451,
+       "firstTokenMs": 221,
+       "generationMs": 29367
+      },
+      {
+       "step": 11,
+       "inputTokens": 9312,
+       "outputTokens": 964,
+       "firstTokenMs": 1007,
+       "generationMs": 29104
+      }
+     ]
+    }
+   },
+   {
+    "build": "head",
+    "commit": "831ea9b2bfadcb04d2735737f577e0aa47063796",
+    "task": "HR-01",
+    "run": 3,
+    "workspace": "head/runs/HR-01-r3-0m0RUy/workspace",
+    "wallSec": 1800.3,
+    "steps": 39,
+    "inputTokens": 365386,
+    "outputTokens": 33147,
+    "error": "运行时长达到上限（1800 秒），本轮已停止",
+    "errorCode": "HARNESS_RUN_LIMIT",
+    "stopped": false,
+    "capped": true,
+    "cappedBy": "harness",
+    "capKind": "time",
+    "interactions": 0,
+    "published": [],
+    "expectedOutputs": {
+     "output/调薪测算.xlsx": null,
+     "output/测算说明.docx": null
+    },
+    "outputFiles": {
+     "output/调薪测算结果.xlsx": {
+      "size": 8193,
+      "sha256": "86c246847c7b3ba6a9522a54ef809fe1b3d5567ff8c4c33b23df9ba0165e166a"
+     }
+    },
+    "inputFilesUnchanged": true,
+    "traceFile": "traces/head-HR-01-r3.json",
+    "timing": {
+     "steps": 40,
+     "inputTokens": 365386,
+     "outputTokens": 33147,
+     "firstTokenMs": 99942,
+     "generationMs": 822406,
+     "wallSec": 1800.3,
+     "toolCounts": {
+      "read": 11,
+      "skills_load": 4,
+      "skills_op_edge_tables_inspect": 2,
+      "skills_op_edge_workbook_view": 2,
+      "bash": 25,
+      "write": 3,
+      "edit": 3
+     },
+     "compactions": 9,
+     "slowestSteps": [
+      {
+       "step": 16,
+       "inputTokens": 9725,
+       "outputTokens": 6725,
+       "firstTokenMs": 1679,
+       "generationMs": 147522
+      },
+      {
+       "step": 6,
+       "inputTokens": 9920,
+       "outputTokens": 4385,
+       "firstTokenMs": 990,
+       "generationMs": 137423
+      },
+      {
+       "step": 27,
+       "inputTokens": 10451,
+       "outputTokens": 4640,
+       "firstTokenMs": 5326,
+       "generationMs": 102498
+      },
+      {
+       "step": 19,
+       "inputTokens": 11034,
+       "outputTokens": 3452,
+       "firstTokenMs": 720,
+       "generationMs": 101787
+      },
+      {
+       "step": 30,
+       "inputTokens": 10832,
+       "outputTokens": 3757,
+       "firstTokenMs": 701,
+       "generationMs": 99780
+      }
+     ]
+    }
+   }
+  ]
+ }
+}

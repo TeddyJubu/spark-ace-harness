@@ -24,7 +24,7 @@ import { childEnvironment, launchProtocol, OutputTail } from '../../src/harness/
 import { KernelEvents } from '../../src/harness/events.js'
 import { ConversationStore } from '../../src/engine/store.js'
 import { AsyncQueue } from '../../src/engine/queue.js'
-import { SparkACEHarness } from '../../src/engine/engine.js'
+import { SparkACEHarness, RUN_LIMITS, runLimitExceeded, runLimitError } from '../../src/engine/engine.js'
 import { PythonEnvironment } from '../../src/skills/python-env.js'
 import { pythonProcess } from '../../src/skills/python-process.js'
 import { createToolBridge, openSkillBridge } from '../../src/skills/bridge.js'
@@ -537,6 +537,49 @@ test('T23 #1/#24: breaking out of send() aborts the run, and close() awaits the 
   const remaining = children()
   await pump
   assert.deepEqual(remaining, [], 'engine.close() must await the kernel child process before resolving')
+})
+
+test('T29 run cap: step/token/time ceilings stop runaway tool loops and report a failure, not success', async t => {
+  // Pure verdicts for the step and token ceilings (defaults sit well above every baseline run).
+  assert.equal(runLimitExceeded({ steps: 0, tokens: 0 }), null)
+  assert.equal(runLimitExceeded({ steps: RUN_LIMITS.steps, tokens: 0 }).kind, 'steps')
+  assert.equal(runLimitExceeded({ steps: 1, tokens: RUN_LIMITS.tokens }).kind, 'tokens')
+  assert.equal(runLimitError(runLimitExceeded({ steps: RUN_LIMITS.steps, tokens: 0 })).code, 'HARNESS_RUN_LIMIT')
+  // Integration: a response that keeps streaming is aborted at the wall-time ceiling and ends as a failure.
+  const dataDir = await tempDir(t)
+  const resDir = await makeResources(t)
+  const data = path.join(dataDir, 'data')
+  await fs.mkdir(data, { recursive: true })
+  const modelServer = await startServer((req, res) => {
+    req.resume()
+    req.on('end', () => {
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' })
+      res.write(`data: ${JSON.stringify({ id: 'x', object: 'chat.completion.chunk', created: 1, model: 'm', choices: [{ index: 0, delta: { content: 'working' } }] })}\n\n`)
+      const timer = setInterval(() => {
+        if (res.writableEnded) return
+        res.write(`data: ${JSON.stringify({ id: 'x', object: 'chat.completion.chunk', created: 1, model: 'm', choices: [{ index: 0, delta: { content: '.' } }] })}\n\n`)
+      }, 100)
+      res.on('close', () => clearInterval(timer))
+    })
+  })
+  t.after(() => modelServer.close())
+  const workspace = path.join(dataDir, 'workspace')
+  await fs.mkdir(workspace, { recursive: true })
+  await fs.writeFile(path.join(data, 'settings.json'), JSON.stringify({
+    model: { source: 'custom', baseUrl: `${modelServer.url}/v1`, modelId: 'mock', contextWindow: 8192, outputTokenLimit: 4096 },
+    toolMode: 'full', workspace, disabledSkills: [],
+  }))
+  const engine = await SparkACEHarness.open({ dataDir: data, resourcesDir: resDir })
+  t.after(() => engine.close().catch(() => {}))
+  const conversation = await engine.createConversation({ workspace })
+  const events = []
+  for await (const event of engine.send({ conversationId: conversation.id, text: 'loop forever', limits: { wallMs: 400 } })) events.push(event)
+  const finished = events.find(event => event.type === 'run.finished')
+  assert.ok(finished?.error, 'a capped run must finish with an error, never as success')
+  assert.equal(finished.code, 'HARNESS_RUN_LIMIT')
+  assert.equal(finished.limit, 'time')
+  assert.notEqual(finished.stopped, true, 'a capped run is a failure, not a user stop')
+  assert.match(finished.error, /上限/)
 })
 
 test('T24 #14/#15: a missing uv rejects instead of hanging, and launchProtocol leaves no ref\'d timers', async t => {

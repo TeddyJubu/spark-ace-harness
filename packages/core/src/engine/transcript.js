@@ -71,7 +71,7 @@ export function applyEvent(state, event, at = Date.now()) {
       state.interactions = []
       // Parts still marked running when the run ended were cut off by the stop or the failure.
       for (const message of messages) for (const part of message.parts) if (['running', 'pending'].includes(part.status)) part.status = event.error ? 'failed' : 'cancelled'
-      if (event.error) state.error = { message: event.error, at, ...(event.stopped ? { stopped: true } : {}) }
+      if (event.error) state.error = { message: event.error, at, ...(event.stopped ? { stopped: true } : {}), ...(event.code ? { code: event.code } : {}), ...(event.limit ? { limit: event.limit } : {}) }
       else delete state.error
       break
   }

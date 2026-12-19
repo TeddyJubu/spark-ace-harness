@@ -29,6 +29,21 @@ const SAMPLING_KEYS = ['temperature', 'topP', 'topK', 'presencePenalty']
 const DEFAULT_SETTINGS = Object.freeze({ model: { source: 'local', id: 'spark-x2.6-1.7b' }, toolMode: 'auto', workspace: path.join(os.homedir(), 'SparkACEHarness'), disabledSkills: [] })
 // Durable transcript writes while streaming; every run boundary is written at once.
 const SAVE_EVERY_MS = 1000
+// A run-level ceiling for endless tool loops that keep making progress (and therefore never trip the
+// idle/response watchdogs). Caps are generous next to the 60-run baseline maxima (35 tool calls,
+// 600 s per turn, ~437K cumulative tokens); a capped run ends as a failed run, never as success.
+export const RUN_LIMITS = Object.freeze({ wallMs: 30 * 60 * 1000, steps: 60, tokens: 1_500_000 })
+export function runLimitExceeded({ steps = 0, tokens = 0 }, limits = RUN_LIMITS) {
+  if (steps >= limits.steps) return { kind: 'steps', message: `运行步数达到上限（${limits.steps} 步），本轮已停止` }
+  if (tokens >= limits.tokens) return { kind: 'tokens', message: `运行 token 用量达到上限（${limits.tokens} tokens），本轮已停止` }
+  return null
+}
+export function runLimitError(verdict) {
+  const error = new Error(verdict.message)
+  error.code = 'HARNESS_RUN_LIMIT'
+  error.limit = verdict.kind
+  return error
+}
 
 export function validateSettings(value) {
   const { model, toolMode, workspace, disabledSkills, language } = value
@@ -180,15 +195,30 @@ export class SparkACEHarness {
    * Runs one user turn. Yields run events (engine/transcript.js) as they happen; the transcript is
    * saved along the way. Interactions (`interaction.requested`) wait for `respond()`.
    */
-  async *send({ conversationId, text, files = [] }) {
+  async *send({ conversationId, text, files = [], limits = {} }) {
     if (this.runs.has(conversationId)) throw new Error('这个对话正在执行，请等待完成或先停止')
     const conversation = await this.conversations.get(conversationId)
     const controller = new AbortController(), queue = new AsyncQueue(), runId = randomUUID()
     const run = { controller, queue, steer: null, requests: new Map(), emit: null, conversation, settled: false, done: null }
     this.runs.set(conversationId, run)
-    let saved = 0, error = null
+    const runLimits = { ...RUN_LIMITS, ...limits }
+    const usage = { steps: 0, tokens: 0 }
+    let saved = 0, error = null, limitError = null
+    const tripLimit = failure => {
+      if (limitError || run.settled) return
+      limitError = failure
+      controller.abort(failure)
+    }
+    const wallTimer = setTimeout(() => tripLimit(runLimitError({ kind: 'time', message: `运行时长达到上限（${Math.round(runLimits.wallMs / 1000)} 秒），本轮已停止` })), runLimits.wallMs)
+    wallTimer.unref?.()
     const emit = event => {
       if (event.type === 'interaction.requested') run.requests.set(event.interaction.id, event.interaction)
+      if (event.type === 'message.usage') {
+        usage.steps += 1
+        usage.tokens += (event.usage.inputTokens || 0) + (event.usage.outputTokens || 0)
+        const verdict = runLimitExceeded(usage, runLimits)
+        if (verdict) tripLimit(runLimitError(verdict))
+      }
       applyEvent(conversation, event)
       queue.push(event)
       if (!/delta$/.test(event.type) || Date.now() - saved > SAVE_EVERY_MS) { saved = Date.now(); void this.conversations.save(conversation).catch(() => {}) }
@@ -255,8 +285,11 @@ export class SparkACEHarness {
         await gateway.close()
       }
     })().catch(failure => { error = failure }).finally(async () => {
+      clearTimeout(wallTimer)
       run.settled = true
-      emit({ type: 'run.finished', runId, ...(error ? controller.signal.aborted ? { error: '已停止', stopped: true } : { error: error.message } : {}) })
+      const stopped = !limitError && controller.signal.aborted
+      const failure = limitError || error
+      emit({ type: 'run.finished', runId, ...(failure ? { error: stopped ? '已停止' : failure.message, ...(stopped ? { stopped: true } : {}), ...(limitError ? { code: limitError.code, limit: limitError.limit } : {}) } : {}) })
       for (const id of run.requests.keys()) this.interactions.get(id)?.reject(new Error('执行已结束'))
       this.runs.delete(conversationId)
       await this.conversations.save(conversation).catch(() => {})

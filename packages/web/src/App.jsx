@@ -3,6 +3,7 @@ import { useEffect, useState } from 'react'
 import { useStore } from './store.js'
 import { Sidebar } from './components/Sidebar.jsx'
 import { Conversation } from './components/Conversation.jsx'
+import { PrivacyPage } from './components/privacy/PrivacyPage.jsx'
 import { Extensions } from './components/extensions/Extensions.jsx'
 import { Settings } from './components/settings/Settings.jsx'
 import { Icon } from './ui/Icon.jsx'
@@ -61,6 +62,14 @@ export function App() {
   // Dialogs render outside the frame; while one is open the frame behind it takes no focus or input.
   const covered = useStore(state => state.settingsTab !== null || state.extensions !== null)
   const extensions = useStore(state => state.extensions)
+  const currentConversation = useStore(state => state.currentId)
+  const [privacyOpen, setPrivacyOpen] = useState(false)
+  const openPrivacy = () => {
+    setPrivacyOpen(true)
+    useStore.setState({ drawerOpen: false })
+  }
+  const closePrivacy = () => setPrivacyOpen(false)
+  useEffect(() => setPrivacyOpen(false), [currentConversation])
   const { dismissError } = useStore.getState()
   const narrow = useNarrow()
   const collapsed = narrow ? !drawerOpen : sidebarCollapsed
@@ -78,11 +87,11 @@ export function App() {
     <div className={css.frame} inert={covered || undefined} data-sidebar-collapsed={collapsed || undefined} data-sidebar-drawer={narrow || undefined} style={{ gridTemplateColumns: columns }}>
       {narrow && <div className={css.drawerMask} aria-hidden="true" onClick={collapsed ? undefined : toggleSidebar} />}
       <div className={css.sidebarCol} style={narrow ? { width: SIDEBAR_WIDTH } : undefined} inert={narrow && collapsed ? true : undefined}>
-        {ready && <Sidebar collapsed={collapsed && !narrow} drawer={narrow} onToggle={toggleSidebar} />}
+        {ready && <Sidebar collapsed={collapsed && !narrow} drawer={narrow} onToggle={toggleSidebar} privacyOpen={privacyOpen} onOpenPrivacy={openPrivacy} onClosePrivacy={closePrivacy} />}
       </div>
       <div className={css.centerCol} inert={narrow && !collapsed ? true : undefined}>
         {!connected && ready && <div role="status" style={{ padding: '6px 16px', textAlign: 'center', fontSize: 12, background: 'var(--dsw-alias-state-warn-tertiary)', color: 'var(--dsw-alias-state-warn-label)' }}>{t("与本地服务的连接已断开，正在重连；如果服务已重启，请用终端里新打印的链接打开")}</div>}
-        {ready ? <Conversation /> : <div style={{ margin: 'auto', color: 'var(--dsw-alias-label-tertiary)', fontSize: 14 }}>{t("正在连接本地服务…")}</div>}
+        {ready ? <><div style={{ display: privacyOpen ? 'none' : 'contents' }}><Conversation /></div>{privacyOpen && <PrivacyPage onBack={closePrivacy} />}</> : <div style={{ margin: 'auto', color: 'var(--dsw-alias-label-tertiary)', fontSize: 14 }}>{t("正在连接本地服务…")}</div>}
       </div>
       {narrow && collapsed && (
         <div className={css.leadingSeat}>

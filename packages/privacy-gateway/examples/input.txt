@@ -1,0 +1,1 @@
+合成演示：联系人张三的个人邮箱是 zhangsan@example.com，内部登录账号为 demo_user_42。

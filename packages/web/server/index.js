@@ -11,6 +11,8 @@ import { serveStatic } from '@hono/node-server/serve-static'
 import { RESPONSE_ALREADY_SENT } from '@hono/node-server/utils/response'
 import open from 'open'
 import { pickNativePath } from './pick-native-path.js'
+import { openPrivacyService } from './privacy.js'
+import { checkPrivacyApi, resolvePrivacyApi } from './privacy-api.js'
 import { SparkACEHarness } from '@sparkaceharness/core'
 import { languageFrom, noticeText } from '@sparkaceharness/core/locale'
 
@@ -35,7 +37,7 @@ function eventHub() {
 }
 
 /** The engine's calls, as the browser makes them. */
-function engineApi({ engine, hub, uploadsDir }) {
+function engineApi({ engine, hub, uploadsDir, privacy }) {
   const stream = async (conversationId, text, files) => {
     let batch = [], timer = null
     const flush = () => { timer = null; if (batch.length) { void hub.emit('run-events', { conversationId, events: batch }); batch = [] } }
@@ -60,6 +62,14 @@ function engineApi({ engine, hub, uploadsDir }) {
     removeConversation: id => engine.conversations.remove(id),
     renameConversation: (id, title) => engine.renameConversation(id, title),
     send(conversationId, text, files) { stream(conversationId, text, files).catch(error => hub.emit('run-error', { conversationId, message: error.message })) },
+    readPrivacySettings: () => privacy.readSettings(),
+    privacyStatus: progressId => privacy.status(progressId),
+    preparePrivacyEnvironment: () => privacy.prepareEnvironment(),
+    downloadPrivacyPackage: () => privacy.downloadPackage(),
+    cancelPrivacyPackageDownload: () => privacy.cancelPackageDownload(),
+    removePrivacyPackage: () => privacy.removePackage(),
+    savePrivacySettings: settings => privacy.saveSettings(settings),
+    redactText: request => privacy.redact(request),
     respond: (id, value) => engine.respond(id, value),
     stop: conversationId => engine.stop(conversationId),
     steer: (conversationId, text) => engine.steer(conversationId, text),
@@ -112,8 +122,8 @@ function engineApi({ engine, hub, uploadsDir }) {
   }
 }
 
-function createApp({ engine, hub, token, uploadsDir, frontend }) {
-  const api = engineApi({ engine, hub, uploadsDir })
+function createApp({ engine, hub, token, uploadsDir, frontend, privacy }) {
+  const api = engineApi({ engine, hub, uploadsDir, privacy })
   const app = new Hono()
   const unauthenticatedNotice = (c, text) => noticeText(text, languageFrom(c.req.header('accept-language')?.split(',')[0]))
 
@@ -225,7 +235,14 @@ export async function startWeb({ dataDir, resourcesDir, port, openBrowser, dev }
   engine.warmUp()
   const token = randomBytes(32).toString('base64url')
   const frontend = dev ? { middlewares: null } : null
-  const app = createApp({ engine, hub, token, uploadsDir, frontend })
+  const privacy = await openPrivacyService({
+    dataDir, resourcesDir,
+    isChatBusy: () => engine.runs.size > 0,
+    getLocalBase: () => engine.models.filename(engine.models.model('spark-x2.6-1.7b')),
+    resolveApi: () => resolvePrivacyApi(engine.settings().model),
+    checkApi: checkPrivacyApi,
+  })
+  const app = createApp({ engine, hub, token, uploadsDir, frontend, privacy })
   const server = await new Promise(resolve => { const instance = serve({ fetch: app.fetch, hostname: '127.0.0.1', port }, () => resolve(instance)) })
   if (dev) {
     const { createServer } = await import('vite')
@@ -234,13 +251,14 @@ export async function startWeb({ dataDir, resourcesDir, port, openBrowser, dev }
     server.once('close', () => { void vite.close() })
   }
   const url = `http://127.0.0.1:${server.address().port}/auth?token=${token}`
+  privacy.prepareEnvironment()
   if (openBrowser) await open(url)
   return {
     url,
     async close() {
       clearTimeout(modelsTimer); clearInterval(uploadSweep)
       await new Promise(resolve => { server.close(resolve); server.closeAllConnections() })
-      await engine.close()
+      await Promise.all([engine.close(), privacy.close()])
     },
   }
 }

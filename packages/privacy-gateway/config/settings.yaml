@@ -1,0 +1,25 @@
+# Core library settings. Use config/settings.local.yaml for machine-specific values.
+local_llm:
+  # Fixed-prompt direct-head service; configure its /v1 endpoint locally.
+  base_url: null
+  model: spark-x2.6-1.7b-joint-head-replay65-850
+  api_key: null
+  # The service owns the pinned training prompt, weights and decoding threshold.
+  response_protocol: entity_spans
+  input_protocol: text
+  prompt_path: null
+  max_chunk_chars: 2000
+  chunk_overlap_chars: 200
+  context_window_chars: 0
+
+policy:
+  # Null uses the bundled files under policies/.
+  path: null
+  custom_rules_path: null
+
+audit:
+  # Optional HMAC key for non-reversible input fingerprints.
+  hmac_key: null
+
+limits:
+  max_request_chars: 200000

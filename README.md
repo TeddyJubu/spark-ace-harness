@@ -19,7 +19,7 @@ pnpm web                      # build the web UI and start it on 127.0.0.1
 
 ```sh
 pnpm test        # core harness tests (packages/core/test/*.test.js)
-pnpm test:m5     # M5 regression suite T01-T28 (needs the skill Python env and LibreOffice)
+pnpm test:m5     # M5 regression suite T01-T29 (needs the skill Python env and LibreOffice)
 pnpm check       # package checks + core tests
 ```
 
@@ -30,7 +30,8 @@ The M5 suite resolves its Python interpreter from `SPARKACEHARNESS_TEST_PYTHON`,
 | Path | Purpose |
 | --- | --- |
 | `packages/core/` | Engine, agent kernel bridge, local model service/gateway, structured skills runtime, delivery checks |
-| `packages/web/` | Slim local web UI (React + Hono server) |
+| `packages/web/` | Slim local web UI (React + Hono server) with the on-device redaction page |
+| `packages/privacy-gateway/` | On-device redaction gateway and ModelScope model-package download flow |
 | `resources/skills/` | Structured edge skills: `edge-tables`, `edge-word`, `edge-evidence`, `edge-workbook`, `edge-files` |
 | `resources/python/` | Skill executor (`execute.py`), shared table layer (`tabular.py`), pinned requirements |
 | `resources/local-model/` | Model catalog, runtime pins, local runtime directory (gitignored) |
@@ -43,4 +44,4 @@ The local model service runs one pinned `llama-server` per machine, recommended 
 
 ## License
 
-Apache-2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE).
+Apache-2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE). Security reports follow [SECURITY.md](SECURITY.md).

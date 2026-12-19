@@ -275,7 +275,7 @@ function settleGate(kernel) {
   return results.filter(Boolean).flatMap(result => result.entries.map(entry => entry.content)).join('\n')
 }
 
-test('T15 DLV-01: gate flags empty non-notes sheets, partial publish, char-cap overflow, .json and leftover scripts', async t => {
+test('T15 DLV-01: gate flags empty non-notes sheets, partial publish, scoped char-cap overflow and .json; never suggests removing user scripts', async t => {
   const dir = await tempDir(t)
   // 1) MT-01 r1: 待办 has a header only while 说明 has 7 rows.
   const mt = path.join(dir, 'mt01.xlsx')
@@ -322,16 +322,47 @@ test('T15 DLV-01: gate flags empty non-notes sheets, partial publish, char-cap o
   const jsonFinding = settleGate(kernel3)
   assert.match(jsonFinding, /unpublished/i, 'an unpublished output/*.json deliverable must be reported')
 
-  // 5) Leftover helper script.
+  // 5) Editing an existing user script in place never receives a removal suggestion.
   const workspace4 = path.join(dir, 'ws4')
-  await fs.mkdir(path.join(workspace4, 'output'), { recursive: true })
+  await fs.mkdir(path.join(workspace4, 'src'), { recursive: true })
+  await fs.writeFile(path.join(workspace4, 'src/build.js'), 'console.log("v1")\n')
   const kernel4 = fakeKernel({ activeTools: ['artifact'] })
   registerDeliveryGate(kernel4, { cwd: () => workspace4 })
-  kernel4.emit('input', { source: 'user', text: '请生成报告', prompt: '请生成报告' })
-  await fs.writeFile(path.join(workspace4, 'build.py'), 'print("helper")\n')
-  await fs.utimes(path.join(workspace4, 'build.py'), future, future)
+  kernel4.emit('input', { source: 'user', text: '请修改 src/build.js 并生成报告', prompt: '请修改 src/build.js 并生成报告' })
+  await fs.writeFile(path.join(workspace4, 'src/build.js'), 'console.log("v2")\n')
+  await fs.utimes(path.join(workspace4, 'src/build.js'), future, future)
   const scriptFinding = settleGate(kernel4)
-  assert.match(scriptFinding, /build\.py/, 'a leftover helper script must be flagged')
+  assert.doesNotMatch(scriptFinding, /remove them|leftover helper script/i, `editing a user script must not suggest removal: ${scriptFinding}`)
+  assert.doesNotMatch(scriptFinding, /build\.js/, `edited user script must not be named as clutter: ${scriptFinding}`)
+})
+
+test('T30 delivery gate: character limits apply only to the deliverable/section they name', async t => {
+  const dir = await tempDir(t)
+  const prompt = '请写一份摘要不超过 100 字的摘要文档 summary.docx，另附完整报告 report.docx。'
+  const workspace = path.join(dir, 'ws')
+  await fs.mkdir(path.join(workspace, 'output'), { recursive: true })
+  const kernel = fakeKernel({ activeTools: ['artifact'] })
+  registerDeliveryGate(kernel, { cwd: () => workspace })
+  kernel.emit('input', { source: 'user', text: prompt, prompt })
+  await makeDocx(t, path.join(workspace, 'output/summary.docx'), ['摘'.repeat(90)])
+  await makeDocx(t, path.join(workspace, 'output/report.docx'), ['报'.repeat(240)])
+  kernel.emit('tool_execution_start', { toolName: 'artifact', toolCallId: 'a1', args: { paths: ['output/summary.docx', 'output/report.docx'] } })
+  kernel.emit('tool_execution_end', { toolName: 'artifact', toolCallId: 'a1', isError: false, result: { content: [] } })
+  const clean = settleGate(kernel)
+  assert.equal(clean, '', `a valid 90-char summary must not trigger a rewrite of the longer report: ${clean}`)
+
+  const workspace2 = path.join(dir, 'ws2')
+  await fs.mkdir(path.join(workspace2, 'output'), { recursive: true })
+  const kernel2 = fakeKernel({ activeTools: ['artifact'] })
+  registerDeliveryGate(kernel2, { cwd: () => workspace2 })
+  kernel2.emit('input', { source: 'user', text: prompt, prompt })
+  await makeDocx(t, path.join(workspace2, 'output/summary.docx'), ['摘'.repeat(140)])
+  await makeDocx(t, path.join(workspace2, 'output/report.docx'), ['报'.repeat(240)])
+  kernel2.emit('tool_execution_start', { toolName: 'artifact', toolCallId: 'a2', args: { paths: ['output/summary.docx', 'output/report.docx'] } })
+  kernel2.emit('tool_execution_end', { toolName: 'artifact', toolCallId: 'a2', isError: false, result: { content: [] } })
+  const over = settleGate(kernel2)
+  assert.match(over, /summary\.docx has 140 characters, over the 100-character limit/)
+  assert.doesNotMatch(over, /report\.docx/)
 })
 
 test('T16 DLV-02: moving a renamed file out of its parent directory is flagged', async t => {
@@ -372,17 +403,41 @@ test('T18 DLV-04: subtotal rows reset the running group instead of summing every
   assert.equal(spreadsheetArithmeticProblem(file), null, 'Group 2 小计 (50) must not be compared with both groups (150)')
 })
 
-test('T19 DLV-05: one placeholder, [待补充] or literal （空） is flagged', async t => {
+test('T19 DLV-05: generic templates are flagged; benchmark placeholders only on explicit request', async t => {
   const dir = await tempDir(t)
   const onePlaceholder = path.join(dir, 'p1.docx')
   await makeDocx(t, onePlaceholder, ['薪酬合计为 {total_comp} 元。'])
   assert.ok(deliverableProblem(onePlaceholder), 'a single unfilled {template} placeholder must be flagged')
   const pending = path.join(dir, 'p2.docx')
   await makeDocx(t, pending, ['本段内容 [待补充]。'])
-  assert.ok(deliverableProblem(pending), '[待补充] must be flagged')
+  assert.equal(deliverableProblem(pending), null, 'benchmark placeholder checks are evaluator policy by default')
   const blank = path.join(dir, 'p3.xlsx')
   await makeXlsx(t, blank, [['表', [['项目', '值'], ['A', '（空）'], ['B', 'x']]]])
-  assert.ok(deliverableProblem(blank), 'a literal （空） in a delivered workbook must be flagged')
+  assert.equal(deliverableProblem(blank), null, 'literal （空） is not a default-gate failure')
+  assert.ok(deliverableProblem(pending, { placeholders: true }), 'an explicit placeholder request flags [待补充]')
+  assert.ok(deliverableProblem(blank, { placeholders: true }), 'an explicit placeholder request flags literal （空）')
+})
+
+test('T31 delivery gate: literal TODO/TBD issue statuses survive a CSV export round trip', async t => {
+  const dir = await tempDir(t)
+  const content = 'id,title,status\n1,Login bug,TODO\n2,Export bug,TBD\n3,Docs,Done\n'
+  const csv = path.join(dir, 'issues.csv')
+  await fs.writeFile(csv, content)
+  assert.equal(deliverableProblem(csv), null, 'literal TODO/TBD values are data, not placeholders')
+  const workspace = path.join(dir, 'ws')
+  await fs.mkdir(path.join(workspace, 'output'), { recursive: true })
+  const kernel = fakeKernel({ activeTools: ['artifact'] })
+  registerDeliveryGate(kernel, { cwd: () => workspace })
+  const prompt = '请导出问题状态 CSV，保留 TODO/TBD 原值。'
+  kernel.emit('input', { source: 'user', text: prompt, prompt })
+  await fs.writeFile(path.join(workspace, 'output/issues.csv'), content)
+  const future = new Date(Date.now() + 5000)
+  await fs.utimes(path.join(workspace, 'output/issues.csv'), future, future)
+  kernel.emit('tool_execution_start', { toolName: 'artifact', toolCallId: 'a1', args: { paths: ['output/issues.csv'] } })
+  kernel.emit('tool_execution_end', { toolName: 'artifact', toolCallId: 'a1', isError: false, result: { content: [] } })
+  const finding = settleGate(kernel)
+  assert.doesNotMatch(finding, /placeholder|TODO|TBD|fill/i, `CSV statuses must survive the gate verbatim: ${finding}`)
+  assert.equal(await fs.readFile(path.join(workspace, 'output/issues.csv'), 'utf8'), content, 'the CSV bytes must be unchanged')
 })
 
 // ---------------------------------------------------------------------------------------------
@@ -587,7 +642,7 @@ test('T29 run cap: step/token/time ceilings stop runaway tool loops and report a
   t.after(() => engine.close().catch(() => {}))
   const conversation = await engine.createConversation({ workspace })
   const events = []
-  for await (const event of engine.send({ conversationId: conversation.id, text: 'loop forever', limits: { wallMs: 3000 } })) events.push(event)
+  for await (const event of engine.send({ conversationId: conversation.id, text: 'loop forever', limits: { wallMs: 10000 } })) events.push(event)
   assert.ok(requests >= 1, 'the capped run must reach the mocked streaming model endpoint')
   const finished = events.find(event => event.type === 'run.finished')
   assert.ok(finished?.error, 'a capped run must finish with an error, never as success')

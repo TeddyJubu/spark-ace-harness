@@ -81,7 +81,7 @@ jobs:
           "$(go env GOPATH)/bin/gitleaks" git --redact --no-banner --log-opts=--all .
 
   m5-regression:
-    name: M5 Regression Suite (T01-T29)
+    name: M5 Regression Suite (T01-T31)
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -109,7 +109,7 @@ jobs:
       - name: Install workspace dependencies
         run: pnpm install --frozen-lockfile
 
-      - name: Run T01-T29 regression suite
+      - name: Run T01-T31 regression suite
         env:
           SPARKACEHARNESS_TEST_PYTHON: ${{ env.pythonLocation }}/bin/python
         run: pnpm test:m5

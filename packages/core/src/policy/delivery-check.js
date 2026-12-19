@@ -47,9 +47,10 @@ function sheetRows(file) {
 // {overall_rate:.4f}): a snake_case name, a name with a format spec, or a call in braces. Braces
 // in formulas such as {x} or {aₙ} do not match.
 const TEMPLATE = /\{(?:[a-z][a-z0-9]*(?:_[a-z0-9]+)+|[a-z_]\w*:[^{}\n]+|[a-z_]\w*\([^{}\n]*\))\}/g
-// Bracketed placeholders and the literal （空） that evidence.read used to print for blank cells:
-// a single one left in a deliverable is an unfilled hand-in (EX-01, QA-02, KB-02).
-const PENDING = /\[待补充\]|【待补充】|\[TBD\]|\bTBD\b|\bTODO\b|（空）|\(空\)/g
+// Bracketed placeholders and the literal （空） that evidence.read used to print for blank cells.
+// These are benchmark/evaluator policy: the default gate only checks them when the user explicitly
+// asks for placeholders to be filled. Literal TODO/TBD values (e.g. an issue-status CSV) are data.
+const PENDING = /\[待补充\]|【待补充】|\[TBD\]|（空）|\(空\)/g
 const MONTHS = { jan: 1, january: 1, feb: 2, february: 2, mar: 3, march: 3, apr: 4, april: 4, may: 5, jun: 6, june: 6, jul: 7, july: 7, aug: 8, august: 8, sep: 9, sept: 9, september: 9, oct: 10, october: 10, nov: 11, november: 11, dec: 12, december: 12 }
 const pad2 = n => String(n).padStart(2, '0')
 const validDate = (y, m, d) => y >= 1990 && y <= 2100 && m >= 1 && m <= 12 && d >= 1 && d <= 31
@@ -133,9 +134,9 @@ function repeatProblem(name, xml) {
   return repeated.size >= 1 ? `${name} contains ${repeated.size} repeated passages (e.g. “${[...repeated][0].slice(0, 20)}…”). Remove the duplicates and regenerate it.` : null
 }
 
-function templateProblem(name, text) {
-  const found = [...new Set([...(text.match(TEMPLATE) || []), ...(text.match(PENDING) || [])])]
-  return found.length >= 1 ? `${name} still has ${found.length} unfilled placeholder(s) (${found.slice(0, 3).join(', ')}). Compute and insert the actual values, and never deliver literal （空）.` : null
+function templateProblem(name, text, { placeholders = false } = {}) {
+  const found = [...new Set([...(text.match(TEMPLATE) || []), ...(placeholders ? (text.match(PENDING) || []) : [])])]
+  return found.length >= 1 ? `${name} still has ${found.length} unfilled placeholder(s) (${found.slice(0, 3).join(', ')}). Compute and insert the actual values.` : null
 }
 
 const NOTES_SHEET = /^(?:说明|备注|notes?|readme)(?:\s*\d+)?$/i
@@ -249,7 +250,7 @@ export function spreadsheetArithmeticProblem(file) {
 }
 
 /** null when the file is a usable deliverable, otherwise the problem in one sentence. */
-export function deliverableProblem(file) {
+export function deliverableProblem(file, { placeholders = false } = {}) {
   const name = path.basename(file), extension = path.extname(file).toLowerCase()
   let stat
   try { stat = fs.statSync(file) } catch { return `${name} does not exist.` }
@@ -261,7 +262,7 @@ export function deliverableProblem(file) {
       if (extension === '.docx') {
         const xml = strFromU8(parts[MAIN_PART[extension]])
         if (!/<w:t[ >]/.test(xml)) return `${name} contains no text.`
-        const template = templateProblem(name, (xml.match(/<w:t[^>]*>[^<]*<\/w:t>/g) || []).map(tag => tag.replace(/<[^>]+>/g, '')).join(''))
+        const template = templateProblem(name, (xml.match(/<w:t[^>]*>[^<]*<\/w:t>/g) || []).map(tag => tag.replace(/<[^>]+>/g, '')).join(''), { placeholders })
         if (template) return template
         const repeat = repeatProblem(name, xml)
         if (repeat) return repeat
@@ -274,8 +275,7 @@ export function deliverableProblem(file) {
         if (sheets.length && dataSheets.length && dataSheets.every(sheet => sheet.rows <= 1)) return `The data sheet(s) in ${name} have at most one row (${dataSheets.map(sheet => sheet.name).join(', ')}). Add data if they hold only headers. If one row is the complete result, explain that in your reply.`
         if (sheets.length && !dataSheets.length && sheets.every(sheet => sheet.rows <= 1)) return `Every sheet in ${name} has at most one row.`
         const text = deliverableText(file)
-        if (/（空）/.test(text)) return `${name} contains the literal （空）. Blank cells stay blank; remove the placeholder text.`
-        const template = templateProblem(name, text)
+        const template = templateProblem(name, text, { placeholders })
         if (template) return template
       }
     } else if (extension === '.pdf') {
@@ -287,7 +287,7 @@ export function deliverableProblem(file) {
     } else if (['.md', '.csv'].includes(extension)) {
       const text = new TextDecoder('utf-8', { fatal: true }).decode(fs.readFileSync(file))
       if (!text.trim()) return `${name} has no content.`
-      const template = templateProblem(name, text)
+      const template = templateProblem(name, text, { placeholders })
       if (template) return template
     }
   } catch { return `${name} is corrupt or cannot be opened.` }

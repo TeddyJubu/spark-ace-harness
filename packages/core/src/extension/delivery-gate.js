@@ -1,5 +1,4 @@
 import path from 'node:path'
-import fs from 'node:fs'
 import { deliverableProblem, deliverableText, extractDates, recentDeliverables, spreadsheetArithmeticProblem, ungroundedDateProblem } from '../policy/delivery-check.js'
 import { workspaceFiles } from '../policy/task-coach.js'
 
@@ -13,34 +12,46 @@ const MAX_CORRECTIONS = 2
 const ARTIFACT_TOOL = 'artifact'
 const SOURCE_TOOLS = new Set(['read', 'skills_op_edge_evidence_read', 'skills_op_edge_tables_inspect', 'skills_op_edge_tables_calculate', 'skills_op_edge_workbook_query', 'skills_op_edge_workbook_view', 'skills_op_edge_files_scan', 'bash'])
 const OUTPUT_PATH = /(?:^|[/\\])output[/\\]/i
-const LEFTOVER_SCRIPT = /\.(?:py|sh|mjs|cjs|js|ps1|bat|rb)$/i
 // "正文不超过 330 字" / "within 400 words"? Only Chinese character caps are parsed deterministically.
 const CHAR_LIMIT = /(?:不(?:得)?超(?:过)?|不(?:得)?多(?:于)?|限|最多|至多|within|max(?:imum)?|under|no more than|at most)\s*(\d{2,5})\s*(?:个)?字|(\d{2,5})\s*(?:个)?字(?:以内|以下|之内)/i
 const characterCount = text => (text.match(/\S/gu) || []).length
+const DELIVERABLE_NAME = /[\w\u4e00-\u9fff.-]+\.(?:docx|md|txt)(?![a-z0-9])/gi
+// A character cap is enforced only on the deliverable/section it names, never on every text file.
+const LIMIT_TARGETS = [
+  { prompt: /摘要|概要|summary|abstract/i, file: /摘要|概要|summary|abstract/i },
+  { prompt: /报告|report/i, file: /报告|report/i },
+  { prompt: /说明|memo|note/i, file: /说明|memo|note/i },
+  { prompt: /提纲|outline/i, file: /提纲|outline/i },
+  { prompt: /总结|conclusion/i, file: /总结|summary|conclusion/i },
+]
+const PLACEHOLDER_REQUEST = /(?:不要|不得|不能|避免|清除|删除|补全|填写|填上|替换|remove|fill|replace|no\s+)[^。；;\n]{0,20}(?:TODO|TBD|待补充|占位符|placeholder|（空）|\(空\))|(?:TODO|TBD|待补充|占位符|placeholder|（空）|\(空\))[^。；;\n]{0,12}(?:不要|不得|不能|避免|清除|删除|补全|填写|填上|替换|remove|fill|replace)/i
+const placeholdersRequested = prompt => PLACEHOLDER_REQUEST.test(prompt)
+
+function scopedCharacterLimits(prompt, files) {
+  const limits = new Map()
+  const byName = new Map(files.map(file => [path.basename(file).toLowerCase(), file]))
+  for (const clause of prompt.split(/[。！？!?；;\n，,]+/)) {
+    const match = CHAR_LIMIT.exec(clause)
+    if (!match) continue
+    const limit = Number(match[1] || match[2])
+    const explicit = new Set([...clause.matchAll(DELIVERABLE_NAME)].map(m => byName.get(m[0].toLowerCase())).filter(Boolean))
+    const targets = new Set(explicit)
+    if (!targets.size) {
+      const keywordTypes = LIMIT_TARGETS.filter(type => type.prompt.test(clause))
+      if (keywordTypes.length) {
+        for (const file of files) if (keywordTypes.some(type => type.file.test(path.basename(file)))) targets.add(file)
+      } else if (files.length === 1) targets.add(files[0])
+    }
+    for (const file of targets) if (!limits.has(file) || limit < limits.get(file)) limits.set(file, limit)
+  }
+  return limits
+}
 const FILE_RENAME_INTENT = /(?:重命名|改名|更名|整理[^，。；\n]{0,16}名称|\brename\b)/i
 const DEFER_FILE_ACTION = /(?:先不要|不要删除|等我确认|待确认|仅预览|preview\s+only|do\s+not\s+delete|wait\s+for\s+confirmation)/i
 
 const resultText = content => typeof content === 'string'
   ? content
   : Array.isArray(content) ? content.map(block => block?.text || '').join('\n') : ''
-
-// Workspace files created since the run started (helper scripts etc.).
-function nowWorkspaceFiles(root, since) {
-  const found = []
-  const walk = (directory, depth) => {
-    let entries
-    try { entries = fs.readdirSync(directory, { withFileTypes: true }) } catch { return }
-    for (const entry of entries) {
-      if (entry.name.startsWith('.') || entry.name === 'node_modules') continue
-      const full = path.join(directory, entry.name)
-      if (entry.isDirectory()) { if (depth < 4) walk(full, depth + 1); continue }
-      if (!entry.isFile()) continue
-      try { if (fs.statSync(full).mtimeMs >= since) found.push(path.relative(root, full).split(path.sep).join('/')) } catch { /* removed meanwhile */ }
-    }
-  }
-  walk(root, 0)
-  return found
-}
 
 export function registerDeliveryGate(kernel, { cwd = () => process.cwd() } = {}) {
   let since = Date.now(), corrections = 0, userPrompt = '', startFiles = null
@@ -79,11 +90,13 @@ export function registerDeliveryGate(kernel, { cwd = () => process.cwd() } = {})
   kernel.on('agent_before_settle', event => {
     if (event.outcome === 'aborted' || corrections >= MAX_CORRECTIONS) return
     const findings = []
-    const limitMatch = CHAR_LIMIT.exec(userPrompt)
-    const charLimit = limitMatch ? Number(limitMatch[1] || limitMatch[2]) : null
+    const textFiles = [...published].filter(file => /\.(?:docx|md|txt)$/i.test(file))
+    const charLimits = scopedCharacterLimits(userPrompt, textFiles)
+    const checkPlaceholders = placeholdersRequested(userPrompt)
     for (const file of published) {
-      let problem = deliverableProblem(file) || spreadsheetArithmeticProblem(file) || ungroundedDateProblem(file, sourceEvidence)
-      if (!problem && charLimit && /\.(?:docx|md|txt)$/i.test(file)) {
+      let problem = deliverableProblem(file, { placeholders: checkPlaceholders }) || spreadsheetArithmeticProblem(file) || ungroundedDateProblem(file, sourceEvidence)
+      const charLimit = charLimits.get(file)
+      if (!problem && charLimit) {
         const chars = characterCount(deliverableText(file))
         if (chars > charLimit) problem = `${path.basename(file)} has ${chars} characters, over the ${charLimit}-character limit stated in the request. Tighten the text and regenerate it.`
       }
@@ -109,9 +122,8 @@ export function registerDeliveryGate(kernel, { cwd = () => process.cwd() } = {})
       const generated = recent.filter(file => !published.has(path.resolve(file)) && (OUTPUT_PATH.test(file) || !published.size))
         .map(file => path.relative(cwd(), file).split(path.sep).join('/'))
       if (generated.length) findings.push(`Created but unpublished: ${generated.slice(0, 8).join(', ')}${generated.length > 8 ? ` (${generated.length} files total)` : ''}. Publish final deliverables with ${ARTIFACT_TOOL} in paths. Leave intermediate files unpublished.`)
-      // Helper scripts left in the workspace are clutter the user did not ask for.
-      const scripts = [...nowWorkspaceFiles(cwd(), since)].filter(file => LEFTOVER_SCRIPT.test(file) && !published.has(path.resolve(cwd(), file)))
-      if (scripts.length) findings.push(`Leftover helper script(s): ${scripts.slice(0, 6).join(', ')}. Remove them from the workspace before finishing.`)
+      // User scripts edited in place are not clutter; harness scratch files live under
+      // .sparkaceharness/ and are never reported as deliverables to remove.
     }
     const fresh = findings.filter(finding => !reported.has(finding))
     if (!fresh.length) return

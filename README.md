@@ -19,7 +19,7 @@ pnpm web                      # build the web UI and start it on 127.0.0.1
 
 ```sh
 pnpm test        # core harness tests (packages/core/test/*.test.js)
-pnpm test:m5     # M5 regression suite T01-T29 (needs the skill Python env and LibreOffice)
+pnpm test:m5     # M5 regression suite T01-T31 (needs the skill Python env and LibreOffice)
 pnpm check       # package checks + core tests
 ```
 

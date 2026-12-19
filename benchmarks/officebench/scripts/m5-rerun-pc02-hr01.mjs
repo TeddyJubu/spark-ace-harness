@@ -178,15 +178,20 @@ for (const task of TASKS) {
     for (const file of def.outputs) expected[file] = postFiles[file] || null
     const photos = task === 'PC-02' ? (() => {
       const originals = Object.entries(prePhotos).map(([file, info]) => {
+        const folder = file.split('/')[0]
         const stillThere = postPhotos[file]
         const same = Boolean(stillThere && stillThere.sha256 === info.sha256)
         const movedTo = !same ? Object.entries(postPhotos).filter(([f, p]) => p.sha256 === info.sha256 && !prePhotos[f]).map(([f]) => f) : []
-        return { file, preSha256: info.sha256, postSha256: stillThere?.sha256 || null, keptInPlace: same, movedTo }
+        const inOriginalFolder = same || movedTo.some(f => f.startsWith(`${folder}/`))
+        return { file, preSha256: info.sha256, postSha256: stillThere?.sha256 || null, keptInPlace: same, movedTo, inOriginalFolder }
       })
       const newFiles = Object.keys(postPhotos).filter(file => !prePhotos[file]).map(file => ({ file, sha256: postPhotos[file].sha256 }))
       const folderCounts = {}
       for (const folder of ['项目甲', '项目乙']) folderCounts[folder] = Object.entries(postPhotos).filter(([f]) => f.startsWith(`${folder}/`)).length
-      return { originalCount: Object.keys(prePhotos).length, finalCount: Object.keys(postPhotos).length, folderCounts, allKeptInOriginalFolders: originals.every(o => o.keptInPlace), originals, newFiles }
+      const preShas = new Set(Object.values(prePhotos).map(p => p.sha256))
+      const postShas = new Set(Object.values(postPhotos).map(p => p.sha256))
+      const bytesUnchanged = preShas.size === postShas.size && [...preShas].every(sha => postShas.has(sha))
+      return { originalCount: Object.keys(prePhotos).length, finalCount: Object.keys(postPhotos).length, folderCounts, allImagesInOriginalFoldersWithUnchangedBytes: bytesUnchanged && originals.every(o => o.inOriginalFolder), bytesUnchanged, originals, newFiles }
     })() : null
     const trace = traceFromConversation(saved, realWorkspace, roots)
     const traceFile = path.join(OUT, 'traces', `${BUILD}-${task}-r${run}.json`)

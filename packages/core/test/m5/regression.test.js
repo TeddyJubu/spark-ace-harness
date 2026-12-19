@@ -316,6 +316,9 @@ test('T15 DLV-01: gate flags empty non-notes sheets, partial publish, char-cap o
   registerDeliveryGate(kernel3, { cwd: () => workspace3 })
   kernel3.emit('input', { source: 'user', text: '请输出结果 JSON', prompt: '请输出结果 JSON' })
   await fs.writeFile(path.join(workspace3, 'output/result.json'), '{"ok":true}')
+  // Filesystems with coarse mtime resolution can round a file written in the same tick below `since`.
+  const future = new Date(Date.now() + 5000)
+  await fs.utimes(path.join(workspace3, 'output/result.json'), future, future)
   const jsonFinding = settleGate(kernel3)
   assert.match(jsonFinding, /unpublished/i, 'an unpublished output/*.json deliverable must be reported')
 
@@ -326,6 +329,7 @@ test('T15 DLV-01: gate flags empty non-notes sheets, partial publish, char-cap o
   registerDeliveryGate(kernel4, { cwd: () => workspace4 })
   kernel4.emit('input', { source: 'user', text: '请生成报告', prompt: '请生成报告' })
   await fs.writeFile(path.join(workspace4, 'build.py'), 'print("helper")\n')
+  await fs.utimes(path.join(workspace4, 'build.py'), future, future)
   const scriptFinding = settleGate(kernel4)
   assert.match(scriptFinding, /build\.py/, 'a leftover helper script must be flagged')
 })
@@ -550,6 +554,14 @@ test('T29 run cap: step/token/time ceilings stop runaway tool loops and report a
   const resDir = await makeResources(t)
   const data = path.join(dataDir, 'data')
   await fs.mkdir(data, { recursive: true })
+  // Reuse the prepared skill environment so the run reaches the model stream instead of failing python setup.
+  const lockDigest = createHash('sha256').update(await fs.readFile(path.join(resources, 'python/requirements.lock'))).digest('hex')
+  const realVenv = path.resolve(path.dirname(path.dirname(PYTHON)))
+  if (fsSync.existsSync(path.join(realVenv, 'bin', 'python'))) {
+    await fs.mkdir(path.join(data, 'runtime'), { recursive: true })
+    await fs.symlink(realVenv, path.join(data, 'runtime/python'))
+    await fs.writeFile(path.join(data, 'runtime/python/.sparkaceharness-lock.json'), JSON.stringify({ sha256: lockDigest }))
+  }
   const modelServer = await startServer((req, res) => {
     req.resume()
     req.on('end', () => {
@@ -573,7 +585,7 @@ test('T29 run cap: step/token/time ceilings stop runaway tool loops and report a
   t.after(() => engine.close().catch(() => {}))
   const conversation = await engine.createConversation({ workspace })
   const events = []
-  for await (const event of engine.send({ conversationId: conversation.id, text: 'loop forever', limits: { wallMs: 400 } })) events.push(event)
+  for await (const event of engine.send({ conversationId: conversation.id, text: 'loop forever', limits: { wallMs: 1200 } })) events.push(event)
   const finished = events.find(event => event.type === 'run.finished')
   assert.ok(finished?.error, 'a capped run must finish with an error, never as success')
   assert.equal(finished.code, 'HARNESS_RUN_LIMIT')

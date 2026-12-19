@@ -10,6 +10,7 @@ import { kernelCompactionSettings } from './budget.js'
 import { kernelCheckpoint } from './session-history.js'
 import { bundledKernel, validateKernelSession, validateKernelState } from './kernel-runtime.js'
 import { approveTool, sensitiveToolCall } from './tool-approval.js'
+import { windowsShell } from './windows-shell.js'
 import { PROGRESS_TIMEOUT_MS, RESPONSE_TIMEOUT_MS } from './progress-timeout.js'
 import { KERNEL_PROVIDER, KERNEL_RPC_MODE, KERNEL_VERSION, GATE_READY_COMMAND, PERMISSION_TITLE, QUESTION_TITLE } from './protocol.js'
 import { modelTokenLimits, contextBudget } from '../policy/context-budget.js'
@@ -78,7 +79,8 @@ export class AgentKernel {
       inputLimits: { images: { resize: { maxWidth: 2048, maxHeight: 2048, maxBytes: Math.floor(MAX_MODEL_IMAGE_BYTES / 3) * 4 } } } }
     const models = { providers: { [KERNEL_PROVIDER]: { baseUrl: profile.baseUrl.replace(/\/+$/, ''), api: 'openai-completions', apiKey: '${SPARKACEHARNESS_PROVIDER_KEY}', models: [model] } } }
     await fs.writeFile(path.join(directory, 'models.json'), JSON.stringify(models, null, 2), { mode: 0o600 })
-    await fs.writeFile(path.join(directory, 'settings.json'), JSON.stringify({ retry: PROVIDER_RETRY, compaction: kernelCompactionSettings(budget, input.tokenScale) }), { mode: 0o600 })
+    const shellPath = await windowsShell()
+    await fs.writeFile(path.join(directory, 'settings.json'), JSON.stringify({ retry: PROVIDER_RETRY, compaction: kernelCompactionSettings(budget, input.tokenScale), ...(shellPath ? { shellPath } : {}) }), { mode: 0o600 })
     // The kernel's official --system-prompt replaces its coding-agent preamble with the SparkACEHarness identity.
     const systemPromptFile = path.join(directory, 'system-prompt.md')
     await fs.writeFile(systemPromptFile, input.systemPrompt, { mode: 0o600 })
@@ -105,6 +107,7 @@ export class AgentKernel {
       cwd: workspace,
       env: childEnvironment({ ...input.runtimeEnvironment, PI_CODING_AGENT_DIR: directory, SPARKACEHARNESS_RPC_MODE: KERNEL_RPC_MODE, SPARKACEHARNESS_PROVIDER_KEY: input.providerKey || 'local',
         SPARKACEHARNESS_BASH_DEFAULT_TIMEOUT: String(Math.min(60, PROGRESS_TIMEOUT_MS / 1000)), SPARKACEHARNESS_BASH_MAX_TIMEOUT: String(RESPONSE_TIMEOUT_MS / 1000),
+        ...(shellPath ? { SPARKACEHARNESS_BASH_SHELL_PATH: shellPath } : {}),
         ...(bridge ? { SPARKACEHARNESS_SKILL_BRIDGE_URL: bridge.url, SPARKACEHARNESS_SKILL_BRIDGE_TOKEN: bridge.token, SPARKACEHARNESS_SKILL_TOOLS_FILE: path.join(directory, 'skill-tools.json'), SPARKACEHARNESS_SKILL_GUIDES_FILE: path.join(directory, 'skill-guides.json'), SPARKACEHARNESS_SKILL_PRELOADED: (bridge.preloaded || []).join(',') } : {}) }),
       signal: halt.signal, input: JSON.stringify(commands[0]) + '\n', closeInput: false, trackOutput: false,
     })

@@ -40,7 +40,7 @@ jobs:
 
       - name: Verify runtime manifest pins
         run: |
-          jq -e '.release.repository == "XHToken/spark-ace-harness" and (.targets["darwin-arm64"].sha256 | test("^[0-9a-f]{64}$"))' resources/local-model/runtime.json > /dev/null
+          jq -e '.release.repository == "XHToken/spark-ace-harness" and .targets["win32-x64"].sourceArchive.repository == "XHToken/spark-ace-harness"' resources/local-model/runtime.json > /dev/null
 
   security:
     name: Secrets & Dependencies

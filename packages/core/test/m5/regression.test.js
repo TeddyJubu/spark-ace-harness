@@ -562,9 +562,11 @@ test('T29 run cap: step/token/time ceilings stop runaway tool loops and report a
     await fs.symlink(realVenv, path.join(data, 'runtime/python'))
     await fs.writeFile(path.join(data, 'runtime/python/.sparkaceharness-lock.json'), JSON.stringify({ sha256: lockDigest }))
   }
+  let requests = 0
   const modelServer = await startServer((req, res) => {
     req.resume()
     req.on('end', () => {
+      requests++
       res.writeHead(200, { 'Content-Type': 'text/event-stream' })
       res.write(`data: ${JSON.stringify({ id: 'x', object: 'chat.completion.chunk', created: 1, model: 'm', choices: [{ index: 0, delta: { content: 'working' } }] })}\n\n`)
       const timer = setInterval(() => {
@@ -585,7 +587,8 @@ test('T29 run cap: step/token/time ceilings stop runaway tool loops and report a
   t.after(() => engine.close().catch(() => {}))
   const conversation = await engine.createConversation({ workspace })
   const events = []
-  for await (const event of engine.send({ conversationId: conversation.id, text: 'loop forever', limits: { wallMs: 1200 } })) events.push(event)
+  for await (const event of engine.send({ conversationId: conversation.id, text: 'loop forever', limits: { wallMs: 3000 } })) events.push(event)
+  assert.ok(requests >= 1, 'the capped run must reach the mocked streaming model endpoint')
   const finished = events.find(event => event.type === 'run.finished')
   assert.ok(finished?.error, 'a capped run must finish with an error, never as success')
   assert.equal(finished.code, 'HARNESS_RUN_LIMIT')

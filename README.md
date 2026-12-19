@@ -4,7 +4,7 @@ On-device agent harness for 1.7B-class local models: a local web UI, a pinned ag
 
 ## Quick start
 
-Requirements: Node.js >= 24.11, pnpm 11, macOS on Apple Silicon (Metal) or Linux; Windows is no longer a supported target.
+Requirements: Node.js >= 24.11, pnpm 11, macOS on Apple Silicon (Metal), Linux, or Windows (Vulkan).
 
 ```sh
 pnpm install

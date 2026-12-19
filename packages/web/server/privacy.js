@@ -276,6 +276,7 @@ export function createPrivacyService({
       else {
         current.child.stdin.end()
         current.shutdownTimer = setTimeout(() => current.child.kill('SIGKILL'), SHUTDOWN_GRACE_MS)
+        current.shutdownTimer.unref?.()
       }
     }
     return current.exited
@@ -299,17 +300,21 @@ export function createPrivacyService({
       stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true,
     })
     const current = { child, revision, pending: null, stopping: false, buffer: '', shutdownTimer: null }
-    current.exited = new Promise(resolve => {
-      child.once('close', () => {
-        clearTimeout(current.shutdownTimer)
-        finish(current, { status: 'failed' })
-        if (worker === current) worker = null
-        resolve()
-      })
-    })
+    let resolveExit
+    current.exited = new Promise(resolve => { resolveExit = resolve })
+    const settleExit = () => {
+      clearTimeout(current.shutdownTimer)
+      finish(current, { status: 'failed' })
+      if (worker === current) worker = null
+      if (resolveExit) { const resolve = resolveExit; resolveExit = null; resolve() }
+    }
+    child.once('close', settleExit)
     child.on('error', error => {
+      // A spawn error (e.g. ENOENT) may never emit 'close': settle the worker so it is not left busy.
       finish(current, { status: error.code === 'ENOENT' ? 'assets_missing' : 'failed' })
-      void stopWorker(current, true)
+      current.stopping = true
+      try { child.kill('SIGKILL') } catch { /* already gone */ }
+      settleExit()
     })
     child.stdin.on('error', () => { void stopWorker(current, true) })
     child.stdout.on('error', () => { void stopWorker(current, true) })
@@ -504,6 +509,7 @@ export function createPrivacyService({
           finish(current, { status: 'timeout' })
           void stopWorker(current, true)
         }, timeoutMs)
+        timer.unref?.()
         current.pending = { requestId, resolve, timer, timing }
         current.child.stdin.write(JSON.stringify({ requestId, text, format, ...(timing && { progress: true }) }) + '\n')
       })

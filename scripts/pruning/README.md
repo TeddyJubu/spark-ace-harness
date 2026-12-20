@@ -1,6 +1,6 @@
 # Deep Model Pruning Pipeline (`XHToken/Spark-X2.6-1.7B`)
 
-Local-only experimental pruning, recovery fine-tuning, GGUF Q4_K_M export, and fast `llama-server` evaluation pipeline for SparkACEHarness. Uses **only** synthetic SparkACEHarness trajectories (`/var/tmp/spark-rl-iteration1/pilot/expert/{train,val}_sft.jsonl`), never OfficeBench fixtures or gold answers.
+Local-only experimental pruning, KL-distillation recovery fine-tuning, GGUF Q4_K_M export, and fast `llama-server` evaluation pipeline for SparkACEHarness. Uses **only** synthetic SparkACEHarness trajectories (`/var/tmp/spark-rl-iteration1/pilot/expert/{train,val}_sft.jsonl`) plus self-contained synthetic probes — never OfficeBench fixtures or gold answers.
 
 ## Verified `spark2_5` Compatibility Findings
 
@@ -13,7 +13,7 @@ Verified directly against upstream `XHToken/Spark-X2.6-1.7B` (`config.json`, `co
 2. **SWA-512 Layer Pruning (`num_hidden_layers` + `layer_types` -> `sliding_window_pattern`) — Fully Supported:**
    - Base model has 28 layers (`21` `sliding_attention` W=512 + `7` `full_attention` global layers at indices `3, 7, 11, 15, 19, 23, 27`).
    - Both `modeling_spark.py` and `XHToken/llama.cpp` (`conversion/spark2_5.py` -> `sliding_window_pattern`, `src/models/spark2-5.cpp` -> `hparams.is_swa_impl`, `src/llama-kv-cache-iswa.cpp` -> `is_swa(il)`) accept arbitrary per-layer boolean arrays without periodic stride constraints.
-   - Supported via `--drop-swa-layers N` (drops lowest Block-Influence SWA layers while preserving all 7 `full_attention` layers, layer 0, and >= 1 SWA layer for non-empty ISWA cache). Default is `0` (FFN-only first for minimal NLL shock on 64 trajectories), with `2` or `4` ready as a one-flag ablation.
+   - Supported via `--drop-swa-layers N` (drops lowest Block-Influence SWA layers while preserving all 7 `full_attention` layers, layer 0, and >= 1 SWA layer for non-empty ISWA cache).
 3. **Unused-Vocab Pruning (`vocab_size = 131072`) — Not Recommended / Kept Intact:**
    - `XHToken/llama.cpp/conversion/base.py:get_vocab_base_pre()` identifies `tokenizer.ggml.pre` by SHA-256 hashing `tokenizer.encode(chktxt)` over a fixed multilingual probe string containing Khmer, Bulgarian Cyrillic, Emoji, CJK, and English.
    - Removing non-EN/ZH tokens or compacting token IDs breaks the pre-tokenizer hash (`NotImplementedError`) and BPE merge DAG unless `XHToken/llama.cpp` itself is patched. Keeping all 131,072 tokens preserves zero-patch GGUF export and native `llama-server` tool-calling.
@@ -29,42 +29,65 @@ Base Q4_K_M gate: strictly `< 1,107,458,944` bytes (`1,056.2 MiB`).
 | Deeper FFN-only | `4096` (`16×256`) | `28` (`21 + 7`) | `1,267.2M` (`-25.8%`) | `~842 MB` |
 | FFN + 4 SWA drop | `4608` (`18×256`) | `24` (`17 + 7`) | `1,200.0M` (`-29.7%`) | `~801 MB` |
 
+## Attempt 3 Results (completed on Modal L4, `$1.575` of `$5.00` cap)
+
+Both exports passed the size gate with **0 alignment fallbacks**:
+
+| Model | Bytes | vs gate | SHA-256 | Pre-recovery val NLL (leaked split) |
+| :--- | ---: | ---: | :--- | ---: |
+| Base `Spark-X2.6-1.7B` Q4_K_M | `1,768,720,512` | — | — | `1.1560` |
+| `ffn4608-l28` | `894,139,264` | `-19.26%` | `d1129ce6424fc886dddf672264922b0103adf14ab553420b351ac6ad66f2b963` | `1.3531` |
+| `ffn4608-l24-swa4` | `798,630,880` | `-27.89%` | `b81cf49664987d5e2e5ac64a15787521ce7441714c5be49ff81af7926445fb7b` | `2.3361` |
+
+Attempt 3 exposed three flaws fixed in the current commit (before any further GPU spend):
+
+1. **Leaked train/val split:** `train_sft.jsonl` and `val_sft.jsonl` shared all 8 template families (7/16 exact duplicate assistant answers, 15/16 near-duplicates). `distill_data.py` now enforces a strict zero-overlap split: train on 6 families (`invoice, ledger, minutes, photos, queue, receipts`) + 48 diverse EN/ZH/Python/JSON/SQL prompts, validate on 2 unseen families (`memo, slides`) + 12 held-out general probes. `check_train_val_leakage(..., strict=True)` raises on the old split and passes on the new one (`max_similarity=0.7235`).
+2. **Broken 0/8 benchmark:** the old eval used a 90s/20-step cap and a partial Python venv (missing `python-docx` deps, `jsonschema`, `duckdb`, etc.). `eval_suite.py` + `bench_bridge.mjs` install the full `resources/python/requirements.in` set, verify imports as `nobody`, and use 240s/35-step limits.
+3. **Overfitting SFT recovery:** `recovery_mode="kl_distill"` (default) trains LoRA against the frozen base model's full 131K-vocab soft distribution (chunked KL, T=2.0, alpha_kl_task=0.85, plus assistant-CE anchor) with best-checkpoint selection gated on unseen-task NLL, general-probe NLL regression (`<= +0.15`), and Python AST sanity.
+
+### Local Apple Silicon M5 Metal profile (32K ctx, `llama-server`, 2 trials)
+
+| Model | File size (MiB) | Peak RSS (MiB) | Prefill (tok/s) | Decode (tok/s) |
+| :--- | ---: | ---: | ---: | ---: |
+| Base | `1686.8` | `2315.3` | `1745.9` | `62.2` |
+| `ffn4608-l28` | `852.7` (`-49.4%`) | `1533.8` (`-33.8%`) | `2192.7` (`+25.6%`) | `81.8` (`+31.5%`) |
+| `ffn4608-l24-swa4` | `761.6` (`-54.8%`) | `1562.8` (`-32.5%`) | `2573.7` (`+47.4%`) | `84.8` (`+36.3%`) |
+
+### Local M5 base benchmark on fixed eval (`$0`)
+
+- `base_local_m5`: **1/8 passed** (`receipts-08`, reward `0.9966`), mean reward `0.1246`; the other 7 failed on invalid/missing deliverables or the 240s wall cap. Base is now above 0/8 so pruning recovery can be compared.
+
 ## Local CPU Unit Tests (`$0`)
 
 ```sh
 /opt/homebrew/bin/python3.13 -m pytest scripts/pruning/test_pruning.py -v
 ```
 
+16 tests cover Q4_K alignment, SWA layer plans, Wanda/activation/Taylor pruning, config/GGUF contract, assistant masking, size gate, Modal syntax/stub-linker safety, zero-overlap leakage guard, KL distillation step, Python runtime health gate, and full GPU+CPU+RAM cost accounting.
+
 ## Modal Execution & Cost Estimate (GPU Owner Handoff)
 
 Two-stage Modal orchestration in `scripts/pruning/modal_prune.py` ensures CUDA compilation **never** bills L4 GPU time:
 
 1. **`build_cuda_llama_server` (CPU-only: `cpu=16, memory=32768, timeout=1800`, NO `gpu`):**
-   - Fast no-op (~3–5s) when `/vol/work/llama.cpp/build-cuda/bin/{llama-server,llama-quantize}` already exist.
-   - Reuses any partial `/vol/work/llama.cpp/build-cuda` ninja cache (e.g. Attempt 1's 51/147 compiled CUDA files), builds remaining targets at `-j 16` with SM-89 + link-time-only CUDA stubs (`-DCMAKE_SKIP_BUILD_RPATH=ON` + `-Wl,-rpath-link,...`), verifies `readelf -d`/`ldd` contain zero stub runtime paths, and calls `vol.commit()`.
-   - Estimated wall time & cost: ~2–4 min on 16 vCPU / 32 GiB (**~$0.03–$0.07**; `$0.00` GPU).
+   - Fast no-op when `/vol/work/llama.cpp/build-cuda/bin/{llama-server,llama-quantize}` already exist (Attempt 3 built them; expected cached verify ~3–5s, `< $0.01`).
+   - Builds with `-DLLAMA_USE_PREBUILT_UI=OFF`, cleans stale UI cache, link-time-only CUDA stubs, `vol.commit()`.
 2. **`run_deep_pruning` (L4 GPU: `gpu="L4", cpu=8, memory=32768, timeout=2400`):**
-   - Calls `vol.reload()` at startup, verifies `ldd` resolves the real NVIDIA driver `libcuda.so.1`, and refuses to compile on L4.
-   - Runs Wanda calibration (~15–25s) → BF16 LoRA recovery (`r=32, alpha=64, dropout=0.10`, 3 epochs with best-val-NLL checkpointing) + CPU merge (~2–3 min) → `Q4_K_M` export + size gate (`< 1,107,458,944` B) (~45s; +45s once for cached `base-Q4_K_M.gguf`) → 16-task val NLL (~30s) → fast CUDA `llama-server` benchmark (~1.5–2.5 min).
-   - Hard timeout guard: `2400s` (40 min).
-   - Estimated wall time & cost:
-     - **Attempt 2 (finishing partial build + first L4 run):** ~2–3 min CPU build (`~$0.04`) + ~6–9 min L4 (`~$0.10–$0.20`) = **~$0.14–$0.24 total** (well inside the `$4.858` remaining budget of the `$5.00` cap).
-     - **Warm follow-up ablations (build cached):** ~5s CPU no-op + ~5–7 min L4 = **~$0.08–$0.16 total**.
+   - Calls `vol.reload()`, verifies real NVIDIA driver linkage, never compiles on L4.
+   - Runs Wanda calibration -> frozen-teacher KL distillation (`kl_distill`, 2 epochs) -> Q4_K_M export + size gate -> non-overlapping val NLL + general probe NLL -> fixed CUDA `llama-server` benchmark (full venv + 240s/35-step limits).
+   - Full Modal rate: L4 `$0.80/h` + 8 CPU cores `$0.3776/h` + 32 GiB RAM `$0.256/h` = **`$1.4336/h` (`~$0.0239/min`)**; the script reports itemized `cost_breakdown`.
 
-### Launch Commands (GPU Owner only — runs both stages automatically)
+### Launch Command (GPU Owner only — runs both stages automatically)
 
 ```sh
-# 1. Default FFN-only structured pruning (6656 -> 4608, 28 layers, Wanda)
+# Attempt 4: ffn4608-l28 frozen-teacher KL distillation recovery
 modal run scripts/pruning/modal_prune.py \
   --target-intermediate-size 4608 \
   --drop-swa-layers 0 \
   --method wanda \
-  --epochs 3.0
-
-# 2. Optional deeper ablation (FFN 4608 + drop 4 lowest-BI SWA-512 layers -> 24 layers, ~800 MB)
-modal run scripts/pruning/modal_prune.py \
-  --target-intermediate-size 4608 \
-  --drop-swa-layers 4 \
-  --method wanda \
-  --epochs 3.0
+  --recovery-mode kl_distill \
+  --epochs 2.0 \
+  --run-name ffn4608-l28-kl
 ```
+
+- **Attempt 4 cost estimate:** cached CPU verify (`< $0.01`) + ~20–30 min L4 run (`~$0.48–$0.72`) = **~$0.55–$0.85 total**, well inside the `$3.425` remaining of the `$5.00` cap.

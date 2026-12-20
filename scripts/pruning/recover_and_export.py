@@ -28,6 +28,10 @@ import torch
 import torch.nn.functional as F
 
 try:
+    from scripts.pruning.distill_data import (
+        build_non_overlapping_split,
+        check_python_sanity_output,
+    )
     from scripts.pruning.prune_spark import (
         BASE_Q4_K_M_BYTES,
         CHECKPOINT_AUX_FILES,
@@ -39,6 +43,10 @@ try:
         verify_pruned_model_forward,
     )
 except ImportError:
+    from distill_data import (  # type: ignore[no-redef]
+        build_non_overlapping_split,
+        check_python_sanity_output,
+    )
     from prune_spark import (  # type: ignore[no-redef]
         BASE_Q4_K_M_BYTES,
         CHECKPOINT_AUX_FILES,
@@ -209,6 +217,502 @@ def compute_assistant_nll(
     }
 
 
+def chunked_kl_divergence(
+    student_logits: torch.Tensor,
+    teacher_logits: torch.Tensor,
+    mask: torch.Tensor | None = None,
+    *,
+    temperature: float = 2.0,
+    chunk_size: int = 256,
+) -> torch.Tensor:
+    """Memory-safe Hinton KL(p_teacher || p_student) * T^2 computed in sequence chunks.
+
+    Expects logits of shape [B, T, V] (already shifted or unshifted consistently).
+    Chunking avoids allocating multi-GB FP32 softmax tensors for 131K vocabularies on 24 GB L4.
+    """
+    if student_logits.shape != teacher_logits.shape:
+        raise ValueError(
+            f"Student/teacher logits shape mismatch: {tuple(student_logits.shape)} vs {tuple(teacher_logits.shape)}"
+        )
+    if temperature <= 0:
+        raise ValueError(f"temperature must be positive, got {temperature}")
+
+    bsz, seq_len, vocab = student_logits.shape
+    flat_s = student_logits.reshape(bsz * seq_len, vocab)
+    flat_t = teacher_logits.detach().reshape(bsz * seq_len, vocab)
+    if mask is not None:
+        flat_m = mask.reshape(bsz * seq_len).to(device=flat_s.device, dtype=torch.bool)
+        if not bool(flat_m.any()):
+            return flat_s.sum() * 0.0
+        flat_s = flat_s[flat_m]
+        flat_t = flat_t[flat_m]
+
+    n_tokens = flat_s.shape[0]
+    inv_t = 1.0 / float(temperature)
+    scale = float(temperature) * float(temperature)
+    kl_total = flat_s.new_zeros((), dtype=torch.float32)
+
+    for start in range(0, n_tokens, chunk_size):
+        end = min(start + chunk_size, n_tokens)
+        s_chunk = flat_s[start:end].float() * inv_t
+        t_chunk = flat_t[start:end].float() * inv_t
+        log_p_s = F.log_softmax(s_chunk, dim=-1)
+        p_t = F.softmax(t_chunk, dim=-1)
+        kl_chunk = F.kl_div(log_p_s, p_t, reduction="sum", log_target=False)
+        kl_total = kl_total + kl_chunk
+
+    return (kl_total / float(max(1, n_tokens))) * scale
+
+
+def compute_distill_step_loss(
+    student_logits: torch.Tensor,
+    teacher_logits: torch.Tensor,
+    labels: torch.Tensor | None = None,
+    *,
+    temperature: float = 2.0,
+    alpha_kl: float = 0.85,
+    chunk_size: int = 256,
+) -> tuple[torch.Tensor, dict[str, float]]:
+    """Compute causal next-token KL distillation loss + optional small assistant-only CE anchor."""
+    if student_logits.shape[1] < 2:
+        raise ValueError("Sequence length must be >= 2 for next-token distillation")
+
+    s_shift = student_logits[:, :-1, :]
+    t_shift = teacher_logits[:, :-1, :]
+
+    kl_loss = chunked_kl_divergence(
+        s_shift,
+        t_shift,
+        mask=None,
+        temperature=temperature,
+        chunk_size=chunk_size,
+    )
+
+    ce_val = 0.0
+    if labels is not None and alpha_kl < 1.0:
+        y_shift = labels[:, 1:]
+        valid = y_shift != -100
+        if bool(valid.any()):
+            flat_s = s_shift.reshape(-1, s_shift.size(-1))[valid.reshape(-1)].float()
+            flat_y = y_shift.reshape(-1)[valid.reshape(-1)]
+            ce_loss = F.cross_entropy(flat_s, flat_y, reduction="mean")
+            ce_val = float(ce_loss.detach().item())
+            total = alpha_kl * kl_loss + (1.0 - alpha_kl) * ce_loss
+        else:
+            total = kl_loss
+    else:
+        total = kl_loss
+
+    metrics = {
+        "loss": float(total.detach().item()),
+        "kl_loss": float(kl_loss.detach().item()),
+        "ce_loss": ce_val,
+    }
+    return total, metrics
+
+
+def run_python_json_sanity_probe(model: torch.nn.Module, tokenizer: Any) -> dict[str, Any]:
+    """Run a deterministic greedy Python/JSON generation probe to catch broken-import overfitting."""
+    messages = [
+        {
+            "role": "system",
+            "content": "You are a concise Python assistant. Reply with valid Python code only.",
+        },
+        {
+            "role": "user",
+            "content": (
+                "Write a short Python snippet that reads `inputs/metrics.json` (a list of dicts with "
+                "`team` and `cost`), sorts by `cost` descending then `team` ascending, and writes "
+                "the top 2 items to `output/top.json`."
+            ),
+        },
+    ]
+    prompt = tokenizer.apply_chat_template(
+        messages,
+        tokenize=False,
+        add_generation_prompt=True,
+        enable_thinking=False,
+    )
+    device = next(model.parameters()).device
+    enc = tokenizer(prompt, return_tensors="pt").to(device)
+    was_training = model.training
+    prev_cache = getattr(model.config, "use_cache", True)
+    model.eval()
+    model.config.use_cache = True
+    try:
+        with torch.no_grad():
+            out = model.generate(
+                **enc,
+                max_new_tokens=160,
+                do_sample=False,
+                pad_token_id=tokenizer.eos_token_id,
+            )
+    finally:
+        model.config.use_cache = prev_cache
+        model.train(was_training)
+
+    new_ids = out[0][enc.input_ids.shape[1] :]
+    text = tokenizer.decode(new_ids, skip_special_tokens=True)
+    result = check_python_sanity_output(text)
+    result["raw_output"] = text[:1000]
+    return result
+
+
+def _encode_records_list(
+    records: Sequence[dict[str, Any]],
+    tokenizer: Any,
+    max_seq: int = 4096,
+) -> list[dict[str, Any]]:
+    template = inject_generation_tags(tokenizer.chat_template)
+    encoded: list[dict[str, Any]] = []
+    for rec in records:
+        enc = tokenizer.apply_chat_template(
+            rec["messages"],
+            chat_template=template,
+            tools=rec.get("tools") or None,
+            return_assistant_tokens_mask=True,
+            tokenize=True,
+            return_dict=True,
+        )
+        ids = list(enc["input_ids"])
+        mask = list(enc["assistant_masks"])
+        if len(ids) > max_seq:
+            if sum(mask[:max_seq]) > 0:
+                ids = ids[:max_seq]
+                mask = mask[:max_seq]
+            else:
+                ids = ids[-max_seq:]
+                mask = mask[-max_seq:]
+        if not (0 < sum(mask) < len(ids)):
+            continue
+        encoded.append(
+            {
+                "id": rec.get("id", f"row-{len(encoded)}"),
+                "family": rec.get("family", ""),
+                "split": rec.get("split", ""),
+                "input_ids": ids,
+                "assistant_mask": mask,
+                "labels": [tok_id if m else -100 for tok_id, m in zip(ids, mask)],
+            }
+        )
+    return encoded
+
+
+def _sync_spark_checkpoint_metadata(src_dir: Path, dst_dir: Path) -> None:
+    for fname in CHECKPOINT_AUX_FILES:
+        src_f = src_dir / fname
+        dst_f = dst_dir / fname
+        if src_f.is_file() and (not dst_f.exists() or fname.endswith(".py") or fname.endswith(".jinja")):
+            shutil.copy2(src_f, dst_f)
+    src_cfg_path = src_dir / "config.json"
+    dst_cfg_path = dst_dir / "config.json"
+    if src_cfg_path.is_file() and dst_cfg_path.is_file():
+        src_cfg = json.loads(src_cfg_path.read_text(encoding="utf-8"))
+        dst_cfg = json.loads(dst_cfg_path.read_text(encoding="utf-8"))
+        if "auto_map" in src_cfg and "auto_map" not in dst_cfg:
+            dst_cfg["auto_map"] = src_cfg["auto_map"]
+        if "architectures" in src_cfg and not dst_cfg.get("architectures"):
+            dst_cfg["architectures"] = src_cfg["architectures"]
+        for key in ("intermediate_size", "num_hidden_layers", "layer_types"):
+            if key in src_cfg:
+                dst_cfg[key] = src_cfg[key]
+        dst_cfg_path.write_text(json.dumps(dst_cfg, indent=2) + "\n", encoding="utf-8")
+    patch_modeling_spark_for_bnb(dst_dir / "modeling_spark.py")
+
+
+def recover_kl_distill(
+    base_hf_dir: str | Path,
+    pruned_dir: str | Path,
+    train_data: str | Path,
+    val_data: str | Path,
+    adapter_dir: str | Path,
+    merged_dir: str | Path,
+    *,
+    epochs: float = 2.0,
+    lr: float = 8e-5,
+    lora_r: int = 32,
+    lora_alpha: int = 64,
+    lora_dropout: float = 0.05,
+    weight_decay: float = 0.05,
+    grad_accum: int = 4,
+    max_seq: int = 4096,
+    temperature: float = 2.0,
+    alpha_kl_task: float = 0.85,
+    max_general_nll_regression: float = 0.15,
+    chunk_size: int = 256,
+    seed: int = 42,
+) -> dict[str, Any]:
+    """Recover pruned model via frozen-teacher KL logit distillation with zero-overlap validation.
+
+    Matches the frozen base_hf teacher's full 131K-vocab distribution across diverse EN/ZH/Python/
+    JSON/SQL/tool-use sequences + disjoint-family SparkACEHarness trajectories, preventing template
+    memorization and rejecting any checkpoint that regresses general NLL or fails Python AST sanity.
+    """
+    import random
+    from peft import LoraConfig, PeftModel, get_peft_model
+    from transformers import AutoModelForCausalLM, AutoTokenizer, get_cosine_schedule_with_warmup
+
+    split = build_non_overlapping_split(train_data, val_data)
+    leakage_report = split["leakage_report"]
+    log(
+        "Zero-overlap split verified: "
+        f"train_tasks={len(split['train_task_rows'])}, general_distill={len(split['general_distill_rows'])}, "
+        f"val_unseen_tasks={len(split['val_task_rows'])}, val_general_probes={len(split['general_val_probes'])}, "
+        f"exact_dups={leakage_report['exact_duplicate_count']}, max_sim={leakage_report['max_similarity']}"
+    )
+
+    pruned_path = Path(pruned_dir)
+    base_path = Path(base_hf_dir)
+    adapter_path = Path(adapter_dir)
+    merged_path = Path(merged_dir)
+    adapter_path.mkdir(parents=True, exist_ok=True)
+    merged_path.mkdir(parents=True, exist_ok=True)
+    patch_modeling_spark_for_bnb(pruned_path / "modeling_spark.py")
+
+    tok = AutoTokenizer.from_pretrained(pruned_path, trust_remote_code=True)
+    train_task_enc = _encode_records_list(split["train_task_rows"], tok, max_seq=max_seq)
+    general_distill_enc = _encode_records_list(split["general_distill_rows"], tok, max_seq=max_seq)
+    val_task_enc = _encode_records_list(split["val_task_rows"], tok, max_seq=8192)
+    val_probe_enc = _encode_records_list(split["general_val_probes"], tok, max_seq=4096)
+
+    # Interleave general EN/ZH/Python/JSON sequences with disjoint-family SparkACEHarness trajectories
+    rng = random.Random(seed)
+    distill_pool: list[tuple[dict[str, Any], float]] = []
+    for row in train_task_enc:
+        distill_pool.append((row, alpha_kl_task))
+    for row in general_distill_enc:
+        distill_pool.append((row, 1.0))  # Pure KL on general corpus
+
+    compute_dtype = torch.bfloat16 if torch.cuda.is_available() and torch.cuda.is_bf16_supported() else torch.float32
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+    log(f"Loading frozen teacher from {base_path} ({compute_dtype})")
+    teacher = AutoModelForCausalLM.from_pretrained(
+        base_path,
+        torch_dtype=compute_dtype,
+        trust_remote_code=True,
+    ).to(device)
+    teacher.eval()
+    teacher.config.use_cache = False
+    for p in teacher.parameters():
+        p.requires_grad_(False)
+
+    base_val_tasks = compute_assistant_nll(teacher, val_task_enc)
+    base_val_probes = compute_assistant_nll(teacher, val_probe_enc)
+    log(
+        f"Teacher baseline: unseen_tasks_nll={base_val_tasks['mean_nll']:.4f}, "
+        f"general_probes_nll={base_val_probes['mean_nll']:.4f}"
+    )
+
+    log(f"Loading pruned student from {pruned_path} ({compute_dtype}) + LoRA r={lora_r}")
+    student_base = AutoModelForCausalLM.from_pretrained(
+        pruned_path,
+        torch_dtype=compute_dtype,
+        trust_remote_code=True,
+    ).to(device)
+    student_base.config.use_cache = False
+    student_base.gradient_checkpointing_enable()
+    student_base.enable_input_require_grads()
+
+    lora_cfg = LoraConfig(
+        r=lora_r,
+        lora_alpha=lora_alpha,
+        lora_dropout=lora_dropout,
+        bias="none",
+        task_type="CAUSAL_LM",
+        target_modules=["q_k_v_proj", "out_proj", "gate_proj", "up_proj", "down_proj"],
+    )
+    student = get_peft_model(student_base, lora_cfg)
+    student.enable_input_require_grads()
+    trainable = sum(p.numel() for p in student.parameters() if p.requires_grad)
+    log(f"Trainable KL-distill LoRA params: {trainable:,}")
+
+    num_epochs_int = max(1, int(math.ceil(epochs)))
+    total_examples = int(round(len(distill_pool) * epochs))
+    total_opt_steps = max(1, math.ceil(total_examples / grad_accum))
+    warmup_steps = max(1, int(total_opt_steps * 0.10))
+
+    optimizer = torch.optim.AdamW(
+        [p for p in student.parameters() if p.requires_grad],
+        lr=lr,
+        weight_decay=weight_decay,
+    )
+    scheduler = get_cosine_schedule_with_warmup(optimizer, num_warmup_steps=warmup_steps, num_training_steps=total_opt_steps)
+
+    history: list[dict[str, Any]] = []
+    max_allowed_general_nll = base_val_probes["mean_nll"] + max_general_nll_regression
+    best_state: dict[str, Any] = {
+        "combined_nll": float("inf"),
+        "step": 0,
+        "unseen_task_nll": float("inf"),
+        "general_probe_nll": float("inf"),
+        "saved": False,
+    }
+
+    def eval_checkpoint(step_num: int, label: str) -> dict[str, Any]:
+        task_res = compute_assistant_nll(student, val_task_enc)
+        probe_res = compute_assistant_nll(student, val_probe_enc)
+        sanity = run_python_json_sanity_probe(student, tok)
+        combined = round(0.5 * task_res["mean_nll"] + 0.5 * probe_res["mean_nll"], 6)
+        general_ok = probe_res["mean_nll"] <= max_allowed_general_nll
+        accepted = bool(sanity["passed"] and general_ok)
+        entry = {
+            "step": step_num,
+            "label": label,
+            "unseen_task_nll": task_res["mean_nll"],
+            "general_probe_nll": probe_res["mean_nll"],
+            "combined_nll": combined,
+            "python_sanity_passed": sanity["passed"],
+            "python_sanity_reason": sanity["reason"],
+            "general_nll_within_guard": general_ok,
+            "accepted": accepted,
+        }
+        history.append(entry)
+        log(
+            f"[eval {label} step={step_num}] unseen_nll={task_res['mean_nll']:.4f} "
+            f"general_nll={probe_res['mean_nll']:.4f} (guard<={max_allowed_general_nll:.4f}) "
+            f"combined={combined:.4f} py_sanity={sanity['passed']}({sanity['reason']})"
+        )
+        if step_num > 0 and accepted and combined < best_state["combined_nll"]:
+            best_state.update(
+                combined_nll=combined,
+                step=step_num,
+                unseen_task_nll=task_res["mean_nll"],
+                general_probe_nll=probe_res["mean_nll"],
+                saved=True,
+            )
+            student.save_pretrained(adapter_path)
+            tok.save_pretrained(adapter_path)
+            log(f"Saved new best KL-distill adapter at step={step_num} (combined_nll={combined:.4f})")
+        return entry
+
+    # Step 0 pre-recovery baseline
+    step0 = eval_checkpoint(0, "pre_recovery")
+
+    eval_interval = max(4, total_opt_steps // 4)
+    torch.manual_seed(seed)
+    t0 = time.monotonic()
+    opt_step = 0
+    seen_examples = 0
+    accum_count = 0
+    running_kl = 0.0
+    optimizer.zero_grad(set_to_none=True)
+
+    for ep in range(num_epochs_int):
+        order = list(distill_pool)
+        rng.shuffle(order)
+        student.train()
+        for row, alpha_kl in order:
+            if seen_examples >= total_examples:
+                break
+            ids = torch.tensor([row["input_ids"]], dtype=torch.long, device=device)
+            labels = (
+                torch.tensor([row["labels"]], dtype=torch.long, device=device)
+                if alpha_kl < 1.0
+                else None
+            )
+            with torch.no_grad():
+                t_logits = teacher(input_ids=ids, use_cache=False).logits
+            s_logits = student(input_ids=ids, use_cache=False).logits
+            loss, m = compute_distill_step_loss(
+                s_logits,
+                t_logits,
+                labels=labels,
+                temperature=temperature,
+                alpha_kl=alpha_kl,
+                chunk_size=chunk_size,
+            )
+            (loss / float(grad_accum)).backward()
+            running_kl += m["kl_loss"]
+            seen_examples += 1
+            accum_count += 1
+
+            if accum_count >= grad_accum or seen_examples >= total_examples:
+                torch.nn.utils.clip_grad_norm_([p for p in student.parameters() if p.requires_grad], 1.0)
+                optimizer.step()
+                scheduler.step()
+                optimizer.zero_grad(set_to_none=True)
+                opt_step += 1
+                if opt_step % 4 == 0 or opt_step == total_opt_steps:
+                    log(
+                        f"opt_step={opt_step}/{total_opt_steps} "
+                        f"avg_kl={running_kl / max(1, accum_count):.4f} lr={scheduler.get_last_lr()[0]:.2e}"
+                    )
+                running_kl = 0.0
+                accum_count = 0
+
+                if opt_step % eval_interval == 0 and opt_step < total_opt_steps:
+                    eval_checkpoint(opt_step, f"mid_ep{ep + 1}")
+                    student.train()
+
+        eval_checkpoint(opt_step, f"end_ep{ep + 1}")
+        if seen_examples >= total_examples:
+            break
+
+    train_sec = round(time.monotonic() - t0, 2)
+    if not best_state["saved"]:
+        log("WARNING: No KL checkpoint beat strict sanity+general guard; saving final adapter for inspection")
+        student.save_pretrained(adapter_path)
+        tok.save_pretrained(adapter_path)
+
+    del student, student_base, teacher, optimizer, scheduler
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+    log("Merging best KL-distill LoRA adapter into pruned BF16 checkpoint on CPU")
+    base_pruned = AutoModelForCausalLM.from_pretrained(
+        pruned_path,
+        torch_dtype=torch.bfloat16,
+        device_map="cpu",
+        trust_remote_code=True,
+    )
+    peft_model = PeftModel.from_pretrained(base_pruned, str(adapter_path))
+    merged_model = peft_model.merge_and_unload()
+    merged_model.save_pretrained(merged_path, safe_serialization=True)
+    tok.save_pretrained(merged_path)
+    _sync_spark_checkpoint_metadata(pruned_path, merged_path)
+
+    smoke = verify_pruned_model_forward(merged_model, seq_len=32)
+    del merged_model, peft_model, base_pruned
+    gc.collect()
+
+    meta = {
+        "mode": "kl_distill",
+        "base_hf_dir": str(base_path),
+        "pruned_dir": str(pruned_path),
+        "adapter_dir": str(adapter_path),
+        "merged_dir": str(merged_path),
+        "leakage_report": {k: v for k, v in leakage_report.items() if k != "per_val"},
+        "train_task_rows": len(train_task_enc),
+        "general_distill_rows": len(general_distill_enc),
+        "val_unseen_task_rows": len(val_task_enc),
+        "val_general_probe_rows": len(val_probe_enc),
+        "epochs": epochs,
+        "lr": lr,
+        "lora_r": lora_r,
+        "lora_alpha": lora_alpha,
+        "lora_dropout": lora_dropout,
+        "weight_decay": weight_decay,
+        "grad_accum": grad_accum,
+        "temperature": temperature,
+        "alpha_kl_task": alpha_kl_task,
+        "max_general_nll_regression": max_general_nll_regression,
+        "trainable_params": trainable,
+        "train_seconds": train_sec,
+        "teacher_baseline": {
+            "unseen_task_nll": base_val_tasks["mean_nll"],
+            "general_probe_nll": base_val_probes["mean_nll"],
+        },
+        "pre_recovery_baseline": step0,
+        "best_checkpoint": best_state,
+        "eval_history": history,
+        "merged_smoke_check": smoke,
+    }
+    (merged_path / "recovery_meta.json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+    return meta
+
+
 def recover_lora(
     pruned_dir: str | Path,
     train_data: str | Path,
@@ -367,26 +871,7 @@ def recover_lora(
     merged_model = peft_model.merge_and_unload()
     merged_model.save_pretrained(merged_path, safe_serialization=True)
     tok.save_pretrained(merged_path)
-
-    for fname in CHECKPOINT_AUX_FILES:
-        src_f = pruned_path / fname
-        dst_f = merged_path / fname
-        if src_f.is_file() and (not dst_f.exists() or fname.endswith(".py") or fname.endswith(".jinja")):
-            shutil.copy2(src_f, dst_f)
-    src_cfg_path = pruned_path / "config.json"
-    dst_cfg_path = merged_path / "config.json"
-    if src_cfg_path.is_file() and dst_cfg_path.is_file():
-        src_cfg = json.loads(src_cfg_path.read_text(encoding="utf-8"))
-        dst_cfg = json.loads(dst_cfg_path.read_text(encoding="utf-8"))
-        if "auto_map" in src_cfg and "auto_map" not in dst_cfg:
-            dst_cfg["auto_map"] = src_cfg["auto_map"]
-        if "architectures" in src_cfg and not dst_cfg.get("architectures"):
-            dst_cfg["architectures"] = src_cfg["architectures"]
-        for key in ("intermediate_size", "num_hidden_layers", "layer_types"):
-            if key in src_cfg:
-                dst_cfg[key] = src_cfg[key]
-        dst_cfg_path.write_text(json.dumps(dst_cfg, indent=2) + "\n", encoding="utf-8")
-    patch_modeling_spark_for_bnb(merged_path / "modeling_spark.py")
+    _sync_spark_checkpoint_metadata(pruned_path, merged_path)
 
     smoke = verify_pruned_model_forward(merged_model, seq_len=32)
     del merged_model, peft_model, base_pruned
@@ -485,6 +970,70 @@ def export_gguf(
     if fallback_warnings:
         log(f"WARNING: llama-quantize reported {len(fallback_warnings)} alignment fallbacks!")
     return info
+
+
+def evaluate_non_overlapping_val_nll(
+    base_hf: str | Path,
+    train_data: str | Path,
+    val_data: str | Path,
+    out_json: str | Path,
+    *,
+    pruned_hf: str | Path | None = None,
+    merged_hf: str | Path | None = None,
+    max_seq: int = 8192,
+) -> dict[str, Any]:
+    """Evaluate strictly non-overlapping unseen task families + general EN/ZH/Python/JSON probes."""
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+
+    split = build_non_overlapping_split(train_data, val_data)
+    tok = AutoTokenizer.from_pretrained(base_hf, trust_remote_code=True)
+    val_task_enc = _encode_records_list(split["val_task_rows"], tok, max_seq=max_seq)
+    val_probe_enc = _encode_records_list(split["general_val_probes"], tok, max_seq=4096)
+
+    def score_ckpt(path: str | Path) -> dict[str, Any]:
+        dtype = torch.bfloat16 if torch.cuda.is_available() and torch.cuda.is_bf16_supported() else torch.float32
+        model = AutoModelForCausalLM.from_pretrained(
+            path,
+            torch_dtype=dtype,
+            device_map="auto" if torch.cuda.is_available() else "cpu",
+            trust_remote_code=True,
+        )
+        unseen = compute_assistant_nll(model, val_task_enc)
+        general = compute_assistant_nll(model, val_probe_enc)
+        sanity = run_python_json_sanity_probe(model, tok)
+        del model
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        return {
+            "unseen_tasks": unseen,
+            "general_probes": general,
+            "combined_nll": round(0.5 * unseen["mean_nll"] + 0.5 * general["mean_nll"], 6),
+            "python_sanity": sanity,
+        }
+
+    result: dict[str, Any] = {
+        "leakage_report": {k: v for k, v in split["leakage_report"].items() if k != "per_val"},
+        "base": score_ckpt(base_hf),
+    }
+    if pruned_hf is not None and Path(pruned_hf).is_dir():
+        result["pruned_pre_recovery"] = score_ckpt(pruned_hf)
+    if merged_hf is not None and Path(merged_hf).is_dir():
+        result["pruned_recovered"] = score_ckpt(merged_hf)
+        result["unseen_delta_vs_base"] = round(
+            result["pruned_recovered"]["unseen_tasks"]["mean_nll"] - result["base"]["unseen_tasks"]["mean_nll"], 6
+        )
+        result["general_delta_vs_base"] = round(
+            result["pruned_recovered"]["general_probes"]["mean_nll"] - result["base"]["general_probes"]["mean_nll"], 6
+        )
+        result["combined_delta_vs_base"] = round(
+            result["pruned_recovered"]["combined_nll"] - result["base"]["combined_nll"], 6
+        )
+
+    out_path = Path(out_json)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(result, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    return result
 
 
 def evaluate_val_nll_comparison(
@@ -741,6 +1290,26 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Recovery LoRA/QLoRA, GGUF Q4_K_M export, val-NLL, and llama-server bench")
     sub = p.add_subparsers(dest="cmd", required=True)
 
+    d = sub.add_parser("distill", help="Run frozen-teacher KL logit distillation recovery + merge")
+    d.add_argument("--base-hf", required=True)
+    d.add_argument("--pruned-dir", required=True)
+    d.add_argument("--train-data", required=True)
+    d.add_argument("--val-data", required=True)
+    d.add_argument("--adapter-dir", required=True)
+    d.add_argument("--merged-dir", required=True)
+    d.add_argument("--epochs", type=float, default=2.0)
+    d.add_argument("--lr", type=float, default=8e-5)
+    d.add_argument("--lora-r", type=int, default=32)
+    d.add_argument("--lora-alpha", type=int, default=64)
+    d.add_argument("--lora-dropout", type=float, default=0.05)
+    d.add_argument("--weight-decay", type=float, default=0.05)
+    d.add_argument("--grad-accum", type=int, default=4)
+    d.add_argument("--max-seq", type=int, default=4096)
+    d.add_argument("--temperature", type=float, default=2.0)
+    d.add_argument("--alpha-kl-task", type=float, default=0.85)
+    d.add_argument("--max-general-nll-regression", type=float, default=0.15)
+    d.add_argument("--seed", type=int, default=42)
+
     r = sub.add_parser("recover", help="Run recovery LoRA/QLoRA on pruned HF model and merge")
     r.add_argument("--pruned-dir", required=True)
     r.add_argument("--train-data", required=True)
@@ -792,7 +1361,29 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
 
 def main(argv: Sequence[str] | None = None) -> None:
     args = parse_args(argv)
-    if args.cmd == "recover":
+    if args.cmd == "distill":
+        meta = recover_kl_distill(
+            args.base_hf,
+            args.pruned_dir,
+            args.train_data,
+            args.val_data,
+            args.adapter_dir,
+            args.merged_dir,
+            epochs=args.epochs,
+            lr=args.lr,
+            lora_r=args.lora_r,
+            lora_alpha=args.lora_alpha,
+            lora_dropout=args.lora_dropout,
+            weight_decay=args.weight_decay,
+            grad_accum=args.grad_accum,
+            max_seq=args.max_seq,
+            temperature=args.temperature,
+            alpha_kl_task=args.alpha_kl_task,
+            max_general_nll_regression=args.max_general_nll_regression,
+            seed=args.seed,
+        )
+        print(json.dumps(meta, indent=2), flush=True)
+    elif args.cmd == "recover":
         meta = recover_lora(
             args.pruned_dir,
             args.train_data,

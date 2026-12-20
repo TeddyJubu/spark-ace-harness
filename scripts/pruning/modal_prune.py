@@ -1,21 +1,23 @@
 #!/usr/bin/env python3
-"""Modal orchestration for Spark-X2.6-1.7B deep pruning, recovery, GGUF export, and fast eval.
+"""Modal orchestration for Spark-X2.6-1.7B deep pruning, KL-distill recovery, GGUF export, and eval.
 
-Architecture (two-stage so CUDA compilation NEVER burns L4 GPU time):
+Two-stage Modal architecture:
 1. `build_cuda_llama_server` (CPU-only: cpu=16, memory=32768, timeout=1800, NO gpu):
-   - Fast no-op if `/vol/work/llama.cpp/build-cuda/bin/{llama-server,llama-quantize}` already exist.
-   - Reuses partial `/vol/work/llama.cpp/build-cuda` ninja cache if valid (clean fallback otherwise).
-   - Builds SM-89 CUDA `llama-server` + `llama-quantize` at `-j 16` linking against CUDA stubs at
-     link time only (`-DCMAKE_SKIP_BUILD_RPATH=ON` + `-Wl,-rpath-link,...` — zero stub RPATH).
-   - Verifies ELF headers (`readelf -d` / `ldd`) contain no stub runtime paths and calls `vol.commit()`.
+   - Fast no-op when `/vol/work/llama.cpp/build-cuda/bin/{llama-server,llama-quantize}` already exist.
+   - Builds SM-89 CUDA `llama-server` + `llama-quantize` with `-DLLAMA_USE_PREBUILT_UI=OFF` and
+     link-time-only CUDA stubs (zero runtime stub RPATH).
 2. `run_deep_pruning` (L4 GPU: gpu="L4", cpu=8, memory=32768, timeout=2400):
-   - Calls `vol.reload()` at startup to see the committed CUDA binaries immediately.
-   - Refuses to compile on L4; verifies `ldd` resolves the real NVIDIA driver `libcuda.so.1`.
-   - Runs Wanda/Activation/Taylor pruning -> BF16 LoRA/QLoRA recovery -> Q4_K_M GGUF export
-     (size gate < 1,107,458,944 bytes) -> 16-task val NLL -> fast CUDA `llama-server` eval.
+   - Calls `vol.reload()`, verifies real NVIDIA driver linkage, never compiles on L4.
+   - Runs Wanda pruning -> frozen-teacher KL logit distillation (`recovery_mode="kl_distill"`,
+     zero-overlap held-out split + Python/JSON sanity gate) -> Q4_K_M GGUF export (strictly
+     < 1,107,458,944 bytes) -> non-overlapping val NLL + general probe NLL -> fixed CUDA
+     `llama-server` harness benchmark (full `requirements.in` skill venv + 240s/35-step limits).
+   - Tracks full Modal cost including GPU + CPU + RAM (`estimate_modal_cost_usd`).
 
-Example launch (GPU Owner only):
-    modal run scripts/pruning/modal_prune.py --target-intermediate-size 4608 --drop-swa-layers 0 --method wanda --epochs 3.0
+Example launch (GPU Owner Attempt 4 — `ffn4608-l28` KL distillation):
+    modal run scripts/pruning/modal_prune.py \
+      --target-intermediate-size 4608 --drop-swa-layers 0 --method wanda \
+      --recovery-mode kl_distill --epochs 2.0 --run-name ffn4608-l28-kl
 """
 
 from __future__ import annotations
@@ -33,7 +35,7 @@ from pathlib import Path
 
 import modal
 
-# Resource & cost constants for reporting and budget guardrails
+# Resource & full Modal pricing constants (GPU + CPU + RAM billed concurrently)
 BUILD_CPU_COUNT = 16
 BUILD_MEMORY_MIB = 32768
 BUILD_TIMEOUT_SECONDS = 1800
@@ -42,7 +44,8 @@ L4_CPU_COUNT = 8
 L4_MEMORY_MIB = 32768
 HARD_TIMEOUT_SECONDS = 2400  # 40 min hard ceiling
 
-MODAL_L4_USD_PER_HOUR = 0.80
+MODAL_GPU_USD_PER_HOUR = {"L4": 0.80}
+MODAL_L4_USD_PER_HOUR = MODAL_GPU_USD_PER_HOUR["L4"]
 MODAL_CPU_USD_PER_CORE_HOUR = 0.0472
 MODAL_MEM_USD_PER_GIB_HOUR = 0.0080
 
@@ -100,6 +103,35 @@ image = (
 DEFAULT_LOG_TAIL_CHARS = 40000
 
 
+def estimate_modal_cost_usd(
+    elapsed_seconds: float,
+    *,
+    gpu: str | None = None,
+    cpu: float = 0.0,
+    memory_mib: float = 0.0,
+) -> dict[str, float]:
+    """Compute itemized Modal spend including GPU + CPU + RAM billing."""
+    if elapsed_seconds < 0:
+        raise ValueError(f"elapsed_seconds must be >= 0, got {elapsed_seconds}")
+    gpu_rate = MODAL_GPU_USD_PER_HOUR.get(gpu, 0.0) if gpu else 0.0
+    if gpu and gpu not in MODAL_GPU_USD_PER_HOUR:
+        raise ValueError(f"Unknown Modal GPU rate for {gpu!r}")
+    cpu_rate = float(cpu) * MODAL_CPU_USD_PER_CORE_HOUR
+    mem_rate = (float(memory_mib) / 1024.0) * MODAL_MEM_USD_PER_GIB_HOUR
+    hours = float(elapsed_seconds) / 3600.0
+    gpu_usd = round(hours * gpu_rate, 4)
+    cpu_usd = round(hours * cpu_rate, 4)
+    mem_usd = round(hours * mem_rate, 4)
+    total_usd = round(hours * (gpu_rate + cpu_rate + mem_rate), 4)
+    return {
+        "gpu_usd": gpu_usd,
+        "cpu_usd": cpu_usd,
+        "memory_usd": mem_usd,
+        "total_usd": total_usd,
+        "hourly_rate_usd": round(gpu_rate + cpu_rate + mem_rate, 4),
+    }
+
+
 def _sh(
     cmd: str,
     cwd: Path | str | None = None,
@@ -150,9 +182,6 @@ def _clean_stale_ui_assets(cuda_build: Path) -> list[str]:
 
 def _build_cmake_configure_cmd(stub_link_dir: str) -> str:
     """Build CMake configure flags for GPU-less CUDA SM-89 build with zero stub RPATH and no UI."""
-    # -DCMAKE_SKIP_BUILD_RPATH=ON stops CMake from embedding /usr/local/cuda/lib64/stubs into DT_RUNPATH.
-    # -L and -Wl,-rpath-link are link-time only (never written to ELF RPATH/RUNPATH), while
-    # -Wl,-rpath,/usr/local/cuda/lib64 points only at the real CUDA runtime libraries.
     link_flags = (
         f"-L{stub_link_dir} "
         f"-Wl,-rpath,{CUDA_LIB_DIR} "
@@ -244,22 +273,22 @@ def build_cuda_llama_server(force_rebuild: bool = False) -> dict:
             "llama_quantize": _verify_no_stub_rpath(llama_quantize_bin),
         }
         elapsed = round(time.monotonic() - t0, 2)
-        print(f"Cached CUDA binaries verified in {elapsed}s (skipping build)", flush=True)
+        cost = estimate_modal_cost_usd(elapsed, gpu=None, cpu=BUILD_CPU_COUNT, memory_mib=BUILD_MEMORY_MIB)
+        print(f"Cached CUDA binaries verified in {elapsed}s (skipping build, est=${cost['total_usd']})", flush=True)
         return {
             "status": "cached",
             "llama_server_bin": str(llama_server_bin),
             "llama_quantize_bin": str(llama_quantize_bin),
             "checks": checks,
             "elapsed_seconds": elapsed,
+            "cost_breakdown": cost,
         }
 
     if force_rebuild and cuda_build.exists():
         shutil.rmtree(cuda_build, ignore_errors=True)
     else:
-        # Remove stale prebuilt UI assets without touching libggml-cuda.a or CUDA objects.
         _clean_stale_ui_assets(cuda_build)
 
-    # Cap ninja jobs to BUILD_CPU_COUNT so nvcc (1-1.5 GiB/job) stays well within 32 GiB RAM.
     jobs = min(BUILD_CPU_COUNT, os.cpu_count() or BUILD_CPU_COUNT)
     stub_link_dir = Path(tempfile.mkdtemp(prefix="cuda-link-stubs-"))
     try:
@@ -275,8 +304,6 @@ def build_cuda_llama_server(force_rebuild: bool = False) -> dict:
 
         reused_cache = (cuda_build / "build.ninja").is_file()
         try:
-            # Re-run CMake configure on existing build-cuda to update LLAMA_USE_PREBUILT_UI=OFF
-            # and stub link flags without invalidating compiled libggml-cuda.a / .cu.o files.
             _sh(cfg_cmd, cwd=llama_dir, env=build_env, timeout=240)
         except Exception as cfg_exc:
             if not reused_cache:
@@ -297,13 +324,10 @@ def build_cuda_llama_server(force_rebuild: bool = False) -> dict:
     vol.commit()
 
     elapsed = round(time.monotonic() - t0, 2)
-    est_usd = round(
-        elapsed * (BUILD_CPU_COUNT * MODAL_CPU_USD_PER_CORE_HOUR + (BUILD_MEMORY_MIB / 1024.0) * MODAL_MEM_USD_PER_GIB_HOUR) / 3600.0,
-        4,
-    )
+    cost = estimate_modal_cost_usd(elapsed, gpu=None, cpu=BUILD_CPU_COUNT, memory_mib=BUILD_MEMORY_MIB)
     print(
         f"Built CUDA llama-server & llama-quantize in {elapsed}s "
-        f"(jobs={jobs}, reused_cache={reused_cache}, est_cpu_usd=${est_usd})",
+        f"(jobs={jobs}, reused_cache={reused_cache}, est_total_usd=${cost['total_usd']})",
         flush=True,
     )
     return {
@@ -314,7 +338,7 @@ def build_cuda_llama_server(force_rebuild: bool = False) -> dict:
         "llama_quantize_bin": str(llama_quantize_bin),
         "checks": checks,
         "elapsed_seconds": elapsed,
-        "estimated_cpu_usd": est_usd,
+        "cost_breakdown": cost,
     }
 
 
@@ -352,7 +376,10 @@ def _resolve_prebuilt_assets(work: Path) -> tuple[Path, Path, Path, Path]:
 
 
 def _ensure_harness_env(work: Path) -> dict[str, str]:
-    """Reuse cached SparkACEHarness repo + pyvenv on /vol/work for harness eval."""
+    """Prepare cached SparkACEHarness repo + FULL verified skill Python venv (readable by nobody)."""
+    sys.path.insert(0, "/pilot/pruning")
+    from eval_suite import ensure_skill_python_venv
+
     repo = work / "repo"
     if not repo.exists():
         _sh(
@@ -371,16 +398,10 @@ def _ensure_harness_env(work: Path) -> dict[str, str]:
         shutil.copy("/bin/true", uvdir / "uv")
         os.chmod(uvdir / "uv", 0o755)
 
-    venv = work / "pyvenv"
-    if not (venv / "bin/python").exists():
-        _sh(f"python3 -m venv {venv}", timeout=60)
-        _sh(f"{venv}/bin/pip install -q openpyxl pillow pypdf python-docx python-pptx reportlab", timeout=180)
-    lock_file = repo / "resources/python/requirements.lock"
-    if lock_file.exists():
-        lock_sha = hashlib.sha256(lock_file.read_bytes()).hexdigest()
-        (venv / ".sparkaceharness-lock.json").write_text(json.dumps({"sha256": lock_sha}))
+    # Install/repair FULL resources/python/requirements.in + chmod a+rX + verify imports as `nobody`.
+    venv = ensure_skill_python_venv(work / "pyvenv", repo, run_as_nobody=True)
 
-    _sh("cp /pilot/pilot/bridge_custom.mjs /pilot/bridge_custom.mjs && chmod 755 /pilot /pilot/bridge_custom.mjs", check=False)
+    _sh("chmod 755 /pilot /pilot/pruning && chmod 644 /pilot/pruning/bench_bridge.mjs", check=False)
     for priv in ("/pilot/loop_a/tasks", "/pilot/pilot/expert", "/vol/pruning"):
         if Path(priv).exists():
             _sh(f"chmod -R go-rwx {priv}", check=False)
@@ -392,6 +413,8 @@ def _ensure_harness_env(work: Path) -> dict[str, str]:
             "SPARK_RESOURCES": str(repo / "resources"),
             "SPARK_PYTHON": str(venv),
             "SPARK_BASE_URL": "http://127.0.0.1:18080/v1",
+            "SPARK_WALL_MS": "240000",
+            "SPARK_MAX_STEPS": "35",
         }
     )
     return env
@@ -409,11 +432,14 @@ def run_deep_pruning(
     target_intermediate_size: int = 4608,
     drop_swa_layers: int = 0,
     method: str = "wanda",
-    epochs: float = 3.0,
-    lr: float = 1.5e-4,
+    recovery_mode: str = "kl_distill",
+    epochs: float = 2.0,
+    lr: float = 8e-5,
     lora_r: int = 32,
     lora_alpha: int = 64,
-    lora_dropout: float = 0.10,
+    lora_dropout: float = 0.05,
+    temperature: float = 2.0,
+    alpha_kl_task: float = 0.85,
     use_qlora: bool = False,
     eval_limit: int = 8,
     skip_harness_eval: bool = False,
@@ -425,13 +451,14 @@ def run_deep_pruning(
     from prune_spark import run_pruning_pipeline
     from recover_and_export import (
         benchmark_gguf_models,
-        evaluate_val_nll_comparison,
+        evaluate_non_overlapping_val_nll,
         export_gguf,
+        recover_kl_distill,
         recover_lora,
     )
 
     t_start = time.monotonic()
-    tag = run_name or f"ffn{target_intermediate_size}_drop{drop_swa_layers}_{method}"
+    tag = run_name or f"ffn{target_intermediate_size}-l{28 - drop_swa_layers}-{recovery_mode}"
     work = Path("/vol/work")
     work.mkdir(parents=True, exist_ok=True)
     run_dir = Path("/vol/pruning") / tag
@@ -439,7 +466,11 @@ def run_deep_pruning(
 
     train_sft = Path("/pilot/pilot/expert/train_sft.jsonl")
     val_sft = Path("/pilot/pilot/expert/val_sft.jsonl")
-    report: dict = {"run_name": tag, "started_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
+    report: dict = {
+        "run_name": tag,
+        "recovery_mode": recovery_mode,
+        "started_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+    }
 
     try:
         base_hf, llama_dir, quant_bin, server_bin = _resolve_prebuilt_assets(work)
@@ -458,22 +489,41 @@ def run_deep_pruning(
         )
         vol.commit()
 
-        # 2. Recovery LoRA/QLoRA on 64 synthetic trajectories with best-val-NLL checkpoint selection + merge
+        # 2. Recovery: frozen-teacher KL logit distillation (default) or legacy SFT
         adapter_dir = run_dir / "adapter"
         merged_hf = run_dir / "merged_hf"
-        report["recovery"] = recover_lora(
-            pruned_dir=pruned_hf,
-            train_data=train_sft,
-            val_data=val_sft,
-            adapter_dir=adapter_dir,
-            merged_dir=merged_hf,
-            epochs=epochs,
-            lr=lr,
-            lora_r=lora_r,
-            lora_alpha=lora_alpha,
-            lora_dropout=lora_dropout,
-            use_qlora=use_qlora,
-        )
+        if recovery_mode == "kl_distill":
+            report["recovery"] = recover_kl_distill(
+                base_hf_dir=base_hf,
+                pruned_dir=pruned_hf,
+                train_data=train_sft,
+                val_data=val_sft,
+                adapter_dir=adapter_dir,
+                merged_dir=merged_hf,
+                epochs=epochs,
+                lr=lr,
+                lora_r=lora_r,
+                lora_alpha=lora_alpha,
+                lora_dropout=lora_dropout,
+                temperature=temperature,
+                alpha_kl_task=alpha_kl_task,
+            )
+        elif recovery_mode == "sft":
+            report["recovery"] = recover_lora(
+                pruned_dir=pruned_hf,
+                train_data=train_sft,
+                val_data=val_sft,
+                adapter_dir=adapter_dir,
+                merged_dir=merged_hf,
+                epochs=epochs,
+                lr=lr,
+                lora_r=lora_r,
+                lora_alpha=lora_alpha,
+                lora_dropout=lora_dropout,
+                use_qlora=use_qlora,
+            )
+        else:
+            raise ValueError(f"Unsupported recovery_mode={recovery_mode!r}; use 'kl_distill' or 'sft'")
         vol.commit()
 
         # 3. Export pruned-Q4_K_M.gguf (enforcing < 1,107,458,944 bytes size gate) + cached base-Q4_K_M.gguf
@@ -505,9 +555,10 @@ def run_deep_pruning(
             }
         vol.commit()
 
-        # 4. Held-out 16-task val NLL comparison (base vs pruned_pre_recovery vs pruned_recovered)
-        report["val_nll"] = evaluate_val_nll_comparison(
+        # 4. Strictly non-overlapping val NLL (unseen families + 12 EN/ZH/Python/JSON probes + Python sanity)
+        report["val_nll"] = evaluate_non_overlapping_val_nll(
             base_hf=base_hf,
+            train_data=train_sft,
             val_data=val_sft,
             out_json=run_dir / "val_nll.json",
             pruned_hf=pruned_hf,
@@ -515,12 +566,12 @@ def run_deep_pruning(
         )
         vol.commit()
 
-        # 5. Fast CUDA llama-server benchmark (speed probe + SparkACEHarness val suite)
+        # 5. Fixed fast CUDA llama-server benchmark (full skill venv + 240s/35-step limits)
         eval_env = None
         eval_script = None
-        if not skip_harness_eval and Path("/pilot/pilot/eval_val.py").is_file():
+        if not skip_harness_eval and Path("/pilot/pruning/eval_suite.py").is_file():
             eval_env = _ensure_harness_env(work)
-            eval_script = Path("/pilot/pilot/eval_val.py")
+            eval_script = Path("/pilot/pruning/eval_suite.py")
 
         report["gguf_benchmark"] = benchmark_gguf_models(
             llama_server_bin=server_bin,
@@ -531,12 +582,14 @@ def run_deep_pruning(
             eval_env=eval_env,
             eval_limit=eval_limit,
             eval_reps=1,
-            eval_timeout=120,
+            eval_timeout=270,
         )
 
         elapsed = round(time.monotonic() - t_start, 2)
+        cost = estimate_modal_cost_usd(elapsed, gpu="L4", cpu=L4_CPU_COUNT, memory_mib=L4_MEMORY_MIB)
         report["elapsed_seconds"] = elapsed
-        report["estimated_usd"] = round(elapsed * MODAL_L4_USD_PER_HOUR / 3600.0, 4)
+        report["cost_breakdown"] = cost
+        report["estimated_usd"] = cost["total_usd"]
         report["status"] = "succeeded"
         (run_dir / "PRUNING_REPORT.json").write_text(
             json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
@@ -544,16 +597,20 @@ def run_deep_pruning(
         vol.commit()
         print(
             f"DONE tag={tag} gguf_bytes={report['pruned_gguf']['gguf_bytes']} "
-            f"val_nll_delta={report['val_nll'].get('delta_vs_base')} "
-            f"elapsed={elapsed}s est_gpu_usd=${report['estimated_usd']}",
+            f"unseen_delta={report['val_nll'].get('unseen_delta_vs_base')} "
+            f"general_delta={report['val_nll'].get('general_delta_vs_base')} "
+            f"elapsed={elapsed}s est_total_usd=${cost['total_usd']} "
+            f"(gpu=${cost['gpu_usd']} cpu=${cost['cpu_usd']} mem=${cost['memory_usd']})",
             flush=True,
         )
         return report
     except Exception as exc:
         elapsed = round(time.monotonic() - t_start, 2)
+        cost = estimate_modal_cost_usd(elapsed, gpu="L4", cpu=L4_CPU_COUNT, memory_mib=L4_MEMORY_MIB)
         report["status"] = "failed"
         report["elapsed_seconds"] = elapsed
-        report["estimated_usd"] = round(elapsed * MODAL_L4_USD_PER_HOUR / 3600.0, 4)
+        report["cost_breakdown"] = cost
+        report["estimated_usd"] = cost["total_usd"]
         report["error"] = repr(exc)
         report["traceback"] = traceback.format_exc()
         (run_dir / "PRUNING_REPORT.json").write_text(
@@ -568,16 +625,19 @@ def main(
     target_intermediate_size: int = 4608,
     drop_swa_layers: int = 0,
     method: str = "wanda",
-    epochs: float = 3.0,
-    lr: float = 1.5e-4,
+    recovery_mode: str = "kl_distill",
+    epochs: float = 2.0,
+    lr: float = 8e-5,
     lora_r: int = 32,
     lora_alpha: int = 64,
-    lora_dropout: float = 0.10,
+    lora_dropout: float = 0.05,
+    temperature: float = 2.0,
+    alpha_kl_task: float = 0.85,
     use_qlora: bool = False,
     eval_limit: int = 8,
     skip_harness_eval: bool = False,
     force_rebuild: bool = False,
-    run_name: str = "",
+    run_name: str = "ffn4608-l28-kl",
 ):
     build_res = build_cuda_llama_server.remote(force_rebuild=force_rebuild)
     print("BUILD_STAGE:", json.dumps(build_res, indent=2), flush=True)
@@ -585,11 +645,14 @@ def main(
         target_intermediate_size=target_intermediate_size,
         drop_swa_layers=drop_swa_layers,
         method=method,
+        recovery_mode=recovery_mode,
         epochs=epochs,
         lr=lr,
         lora_r=lora_r,
         lora_alpha=lora_alpha,
         lora_dropout=lora_dropout,
+        temperature=temperature,
+        alpha_kl_task=alpha_kl_task,
         use_qlora=use_qlora,
         eval_limit=eval_limit,
         skip_harness_eval=skip_harness_eval,

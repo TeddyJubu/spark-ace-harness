@@ -20,6 +20,19 @@ import torch.nn as nn
 import torch.nn.functional as F
 from safetensors.torch import load_file
 
+from scripts.pruning.distill_data import (
+    HELD_OUT_FAMILIES,
+    TRAIN_FAMILIES,
+    build_general_distillation_corpus,
+    build_held_out_general_probes,
+    build_non_overlapping_split,
+    check_python_sanity_output,
+    check_train_val_leakage,
+)
+from scripts.pruning.eval_suite import (
+    REQUIRED_RUNTIME_IMPORTS,
+    verify_python_runtime,
+)
 from scripts.pruning.prune_spark import (
     BASE_Q4_K_M_BYTES,
     NEW_BNB_CAST,
@@ -42,7 +55,9 @@ from scripts.pruning.prune_spark import (
 )
 from scripts.pruning.recover_and_export import (
     build_llama_server_cmd,
+    chunked_kl_divergence,
     compute_assistant_nll,
+    compute_distill_step_loss,
     enforce_gguf_size_gate,
 )
 
@@ -742,4 +757,180 @@ def test_modal_prune_stub_linker_safety_and_prebuilt_guard(monkeypatch, tmp_path
     (work / "llama.cpp/convert_hf_to_gguf.py").write_text("", encoding="utf-8")
     with pytest.raises(RuntimeError, match="Refusing to compile on L4 GPU"):
         mp._resolve_prebuilt_assets(work)
+
+
+def test_train_val_zero_overlap_leakage_guard():
+    # 1. Synthetic exact-duplicate leakage must fail strictly
+    leaked_train = [
+        {"id": "t0", "family": "invoice", "messages": [{"role": "assistant", "content": "Done. Delivered output/bill.xlsx."}]},
+    ]
+    leaked_val = [
+        {"id": "v0", "family": "invoice", "messages": [{"role": "assistant", "content": "Done. Delivered output/bill.xlsx."}]},
+    ]
+    with pytest.raises(ValueError, match="exact_duplicate_assistant_turns=1"):
+        check_train_val_leakage(leaked_train, leaked_val, strict=True)
+
+    # 2. If the old pilot split exists on disk, verify the guard catches its 7 exact duplicates & family leak
+    old_train_path = Path("/var/tmp/spark-rl-iteration1/pilot/expert/train_sft.jsonl")
+    old_val_path = Path("/var/tmp/spark-rl-iteration1/pilot/expert/val_sft.jsonl")
+    if old_train_path.is_file() and old_val_path.is_file():
+        old_train = [json.loads(l) for l in old_train_path.read_text(encoding="utf-8").splitlines() if l.strip()]
+        old_val = [json.loads(l) for l in old_val_path.read_text(encoding="utf-8").splitlines() if l.strip()]
+        old_report = check_train_val_leakage(old_train, old_val, strict=False)
+        assert old_report["passed"] is False
+        assert old_report["exact_duplicate_count"] == 7
+        assert old_report["max_similarity"] == 1.0
+        with pytest.raises(ValueError, match="leakage check FAILED"):
+            check_train_val_leakage(old_train, old_val, strict=True)
+
+        # New split must pass strictly with 0 exact dups, 0 near dups, and disjoint families
+        new_split = build_non_overlapping_split(old_train_path, old_val_path)
+        rep = new_split["leakage_report"]
+        assert rep["passed"] is True
+        assert rep["exact_duplicate_count"] == 0
+        assert rep["near_duplicate_count"] == 0
+        assert rep["family_overlap"] == []
+        assert rep["max_similarity"] < 0.75
+        assert set(TRAIN_FAMILIES).isdisjoint(set(HELD_OUT_FAMILIES))
+        assert len(new_split["val_task_rows"]) == 4
+        assert len(new_split["general_val_probes"]) == 12
+        assert len(new_split["general_distill_rows"]) == 48
+    else:
+        # Always verify built-in general distillation corpus vs held-out general probes has zero leakage
+        gen_rep = check_train_val_leakage(
+            build_general_distillation_corpus(),
+            build_held_out_general_probes(),
+            strict=True,
+        )
+        assert gen_rep["passed"] is True
+        assert gen_rep["exact_duplicate_count"] == 0
+
+
+def test_teacher_distillation_kl_loss_step_and_python_sanity():
+    torch.manual_seed(42)
+    teacher = TinySparkForCausalLM(TinySpark2_5Config(intermediate_size=512))
+    teacher.eval()
+    for p in teacher.parameters():
+        p.requires_grad_(False)
+
+    student = TinySparkForCausalLM(TinySpark2_5Config(intermediate_size=256))
+    student.train()
+
+    ids = torch.randint(0, 256, (1, 20), dtype=torch.long)
+    labels = ids.clone()
+    labels[:, :10] = -100
+
+    with torch.no_grad():
+        # Scale teacher logits to simulate a sharp pretrained distribution (not uniform random init)
+        t_logits = teacher(input_ids=ids).logits * 6.0
+
+    # 1. Self-KL is ~0 and chunked KL matches full-sequence KL identically
+    self_kl = chunked_kl_divergence(t_logits, t_logits, temperature=2.0, chunk_size=4)
+    assert math.isclose(float(self_kl.item()), 0.0, abs_tol=1e-5)
+
+    s_logits0 = student(input_ids=ids).logits
+    kl_chunked = chunked_kl_divergence(s_logits0[:, :-1, :], t_logits[:, :-1, :], temperature=2.0, chunk_size=5)
+    kl_full = chunked_kl_divergence(s_logits0[:, :-1, :], t_logits[:, :-1, :], temperature=2.0, chunk_size=64)
+    assert torch.allclose(kl_chunked, kl_full, atol=1e-5)
+
+    # 2. Gradient descent steps with compute_distill_step_loss strictly decrease pure KL and hybrid total loss
+    opt = torch.optim.AdamW(student.parameters(), lr=2e-3)
+    kl_losses = []
+    for _ in range(5):
+        opt.zero_grad(set_to_none=True)
+        s_logits = student(input_ids=ids).logits
+        loss, metrics = compute_distill_step_loss(
+            s_logits, t_logits, labels=None, temperature=2.0, alpha_kl=1.0, chunk_size=6
+        )
+        assert torch.isfinite(loss)
+        loss.backward()
+        opt.step()
+        kl_losses.append(metrics["kl_loss"])
+    assert kl_losses[-1] < kl_losses[0], f"Expected KL loss to decrease, got {kl_losses}"
+
+    hybrid_loss, hybrid_metrics = compute_distill_step_loss(
+        student(input_ids=ids).logits, t_logits, labels=labels, temperature=2.0, alpha_kl=0.85, chunk_size=6
+    )
+    assert torch.isfinite(hybrid_loss) and hybrid_metrics["ce_loss"] > 0.0
+
+    # 3. Python sanity probe catches Attempt-3's exact broken import hallucination
+    bad_code = "```python\nfrom json import json, load_dict\ndata = load_dict(json.load(open('inputs/metrics.json')))\n```"
+    bad_res = check_python_sanity_output(bad_code)
+    assert bad_res["passed"] is False
+    assert "from json import json" in bad_res["reason"]
+
+    good_code = (
+        "```python\nimport json\nfrom pathlib import Path\n"
+        "data = json.loads(Path('inputs/metrics.json').read_text())\n"
+        "top = sorted(data, key=lambda d: (-d['cost'], d['team']))[:2]\n"
+        "Path('output/top.json').write_text(json.dumps(top))\n```"
+    )
+    good_res = check_python_sanity_output(good_code)
+    assert good_res["passed"] is True
+
+
+def test_python_runtime_health_gate_and_docx_coverage():
+    import sys
+
+    # Required modules must explicitly cover python-docx + section.py deps (typing_extensions, lxml) & skill runtime
+    for mod in ("docx", "docx.oxml.section", "typing_extensions", "lxml.etree", "jsonschema", "duckdb", "openpyxl", "pptx", "pypdf", "pdfplumber"):
+        assert mod in REQUIRED_RUNTIME_IMPORTS
+
+    # Missing module must fail loudly before any benchmark starts
+    with pytest.raises(RuntimeError, match="health gate FAILED"):
+        verify_python_runtime(sys.executable, run_as_nobody=False, required_imports=("__definitely_missing_pkg_xyz__",))
+
+    # Ensure modal_prune._ensure_harness_env invokes ensure_skill_python_venv(..., run_as_nobody=True)
+    modal_src = (Path(__file__).resolve().parent / "modal_prune.py").read_text(encoding="utf-8")
+    assert "ensure_skill_python_venv" in modal_src
+    assert "run_as_nobody=True" in modal_src
+    assert "/pilot/pruning/eval_suite.py" in modal_src
+
+
+def test_modal_cpu_ram_gpu_cost_accounting(monkeypatch):
+    import importlib
+    import sys
+    import types
+
+    class _FakeImage:
+        def __getattr__(self, _name):
+            return lambda *a, **kw: self
+
+    class _FakeApp:
+        def __init__(self, _name):
+            pass
+
+        def function(self, *a, **kw):
+            return lambda fn: fn
+
+        def local_entrypoint(self, *a, **kw):
+            return lambda fn: fn
+
+    fake_modal = types.ModuleType("modal")
+    fake_modal.App = _FakeApp  # type: ignore[attr-defined]
+    fake_modal.Volume = SimpleNamespace(from_name=lambda *a, **kw: SimpleNamespace(reload=lambda: None, commit=lambda: None))  # type: ignore[attr-defined]
+    fake_modal.Image = SimpleNamespace(from_registry=lambda *a, **kw: _FakeImage())  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "modal", fake_modal)
+    sys.modules.pop("scripts.pruning.modal_prune", None)
+    mp = importlib.import_module("scripts.pruning.modal_prune")
+
+    # CPU-only 16 vCPU + 32 GiB for 1 hour -> $0 GPU, >$1.00 CPU+RAM
+    cpu_1h = mp.estimate_modal_cost_usd(3600, gpu=None, cpu=16, memory_mib=32768)
+    assert cpu_1h["gpu_usd"] == 0.0
+    assert math.isclose(cpu_1h["cpu_usd"] + cpu_1h["memory_usd"], cpu_1h["total_usd"], abs_tol=1e-3)
+    assert 0.95 < cpu_1h["total_usd"] < 1.10
+
+    # L4 + 8 vCPU + 32 GiB for 1 hour -> includes GPU ($0.80) + CPU ($0.3776) + RAM ($0.256) = ~$1.4336 (~1.79x GPU-only)
+    l4_1h = mp.estimate_modal_cost_usd(3600, gpu="L4", cpu=8, memory_mib=32768)
+    assert l4_1h["gpu_usd"] == 0.80
+    assert l4_1h["cpu_usd"] > 0.35
+    assert l4_1h["memory_usd"] > 0.20
+    assert math.isclose(l4_1h["gpu_usd"] + l4_1h["cpu_usd"] + l4_1h["memory_usd"], l4_1h["total_usd"], abs_tol=1e-3)
+    assert l4_1h["total_usd"] > 1.7 * l4_1h["gpu_usd"]
+
+    with pytest.raises(ValueError):
+        mp.estimate_modal_cost_usd(-10, gpu="L4", cpu=8, memory_mib=32768)
+    with pytest.raises(ValueError):
+        mp.estimate_modal_cost_usd(60, gpu="UNKNOWN_GPU", cpu=8, memory_mib=32768)
+
 

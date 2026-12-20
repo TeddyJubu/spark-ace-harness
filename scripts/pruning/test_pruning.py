@@ -910,6 +910,12 @@ def test_python_runtime_health_gate_and_docx_coverage():
     es_src = (Path(__file__).resolve().parent / "eval_suite.py").read_text(encoding="utf-8")
     assert "--isolated" in es_src and "--ignore-installed" in es_src
     assert "-u" in es_src and "PYTHONPATH" in es_src
+    # Regression for Attempt 5: Modal mounts loop_a at /pilot/loop_a, not the Mac /var/tmp path.
+    assert "SPARK_LOOP_A_DIR" in es_src
+    assert "SPARK_LOOP_A_DIR" in modal_src
+    re_src = (Path(__file__).resolve().parent / "recover_and_export.py").read_text(encoding="utf-8")
+    assert '"--loop-a-dir"' in re_src
+    assert "timeout=180" in es_src
     # pip repair must use the venv's own python and pass --isolated --ignore-installed
     import subprocess as _subprocess
 

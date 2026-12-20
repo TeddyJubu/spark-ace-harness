@@ -54,7 +54,7 @@ EXTRA_RUNTIME_PACKAGES = (
     "lxml",
 )
 
-DEFAULT_LOOP_A_DIR = Path("/var/tmp/spark-rl-iteration1/loop_a")
+DEFAULT_LOOP_A_DIR = Path(os.environ.get("SPARK_LOOP_A_DIR", "/var/tmp/spark-rl-iteration1/loop_a"))
 DEFAULT_BRIDGE_PATH = Path(__file__).resolve().parent / "bench_bridge.mjs"
 
 
@@ -112,7 +112,7 @@ def verify_python_runtime(
         cmd,
         capture_output=True,
         text=True,
-        timeout=60,
+        timeout=180,
         env=env,
     )
     if proc.returncode != 0:

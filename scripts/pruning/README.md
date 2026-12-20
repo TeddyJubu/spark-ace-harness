@@ -94,10 +94,10 @@ Fixes in the next commit (local-only `exp/deep-model-pruning`):
 ### Launch Commands (GPU Owner only)
 
 ```sh
-# Attempt 5a: improved ffn4608-l28 KL distillation (training + export only, ~25 min L4)
+# Attempt 5a: improved ffn4608-l28 KL distillation (training + export only, ~25-30 min L4)
 modal run scripts/pruning/modal_prune.py \
   --target-intermediate-size 4608 --drop-swa-layers 0 --method wanda \
-  --recovery-mode kl_distill --epochs 3.0 --lora-r 64 --lora-alpha 128 \
+  --recovery-mode kl_distill --epochs 2.0 --lora-r 64 --lora-alpha 128 \
   --skip-harness-eval --run-name ffn4608-l28-kl2
 
 # Benchmark-only against an existing run (base vs pruned, fixed 8-task eval; no retraining)

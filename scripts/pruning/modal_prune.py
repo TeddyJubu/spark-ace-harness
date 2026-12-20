@@ -42,7 +42,7 @@ BUILD_TIMEOUT_SECONDS = 1800
 
 L4_CPU_COUNT = 8
 L4_MEMORY_MIB = 32768
-HARD_TIMEOUT_SECONDS = 2400  # 40 min hard ceiling
+HARD_TIMEOUT_SECONDS = 3600  # 60 min hard ceiling
 
 MODAL_GPU_USD_PER_HOUR = {"L4": 0.80}
 MODAL_L4_USD_PER_HOUR = MODAL_GPU_USD_PER_HOUR["L4"]
@@ -417,6 +417,7 @@ def _ensure_harness_env(work: Path) -> dict[str, str]:
             "SPARK_ENTRY": str(repo / "packages/core/src/engine/engine.js"),
             "SPARK_RESOURCES": str(repo / "resources"),
             "SPARK_PYTHON": str(venv),
+            "SPARK_LOOP_A_DIR": "/pilot/loop_a",
             "SPARK_BASE_URL": "http://127.0.0.1:18080/v1",
             "SPARK_WALL_MS": "240000",
             "SPARK_MAX_STEPS": "35",

@@ -1279,16 +1279,19 @@ def benchmark_gguf_models(
                     env.pop("PYTHONHOME", None)
                     env["PYTHONNOUSERSITE"] = "1"
                     env["SPARK_BASE_URL"] = f"http://127.0.0.1:{port}/v1"
+                    eval_cmd = [
+                        sys.executable,
+                        str(eval_script),
+                        tag,
+                        str(eval_out),
+                        "--limit", str(eval_limit),
+                        "--reps", str(eval_reps),
+                        "--timeout", str(eval_timeout),
+                    ]
+                    if env.get("SPARK_LOOP_A_DIR"):
+                        eval_cmd.extend(["--loop-a-dir", env["SPARK_LOOP_A_DIR"]])
                     run_cmd(
-                        [
-                            sys.executable,
-                            str(eval_script),
-                            tag,
-                            str(eval_out),
-                            "--limit", str(eval_limit),
-                            "--reps", str(eval_reps),
-                            "--timeout", str(eval_timeout),
-                        ],
+                        eval_cmd,
                         env=env,
                         timeout=max(600, eval_limit * eval_reps * (eval_timeout + 30)),
                     )

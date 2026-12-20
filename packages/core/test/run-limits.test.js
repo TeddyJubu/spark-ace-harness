@@ -1,16 +1,15 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs/promises'
-import fsSync from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { createHash } from 'node:crypto'
-import { execFileSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import { createServer } from 'node:http'
 import { SparkACEHarness, RUN_LIMITS, runLimitExceeded, runLimitError } from '../src/engine/engine.js'
 
 const resources = fileURLToPath(new URL('../../../resources/', import.meta.url))
+const delay = ms => new Promise(resolve => setTimeout(resolve, ms))
 
 async function startServer(handler) {
   const server = createServer(handler)
@@ -27,23 +26,31 @@ async function tempDir(t) {
 async function preparedEngine(t, modelServer) {
   const dir = await tempDir(t)
   const resourcesDir = path.join(dir, 'resources')
-  await fs.mkdir(path.join(resourcesDir, 'bin', `${process.platform}-${process.arch}`), { recursive: true })
-  for (const name of ['skills', 'python', 'local-model']) await fs.symlink(path.join(resources, name), path.join(resourcesDir, name))
-  await fs.writeFile(path.join(resourcesDir, 'bin', `${process.platform}-${process.arch}`, 'uv'), '#!/bin/sh\nexit 1\n', { mode: 0o755 })
+  const binDir = path.join(resourcesDir, 'bin', `${process.platform}-${process.arch}`)
+  await fs.mkdir(binDir, { recursive: true })
+  const linkType = process.platform === 'win32' ? 'junction' : 'dir'
+  for (const name of ['skills', 'python', 'local-model']) await fs.symlink(path.join(resources, name), path.join(resourcesDir, name), linkType)
+  await fs.writeFile(path.join(binDir, process.platform === 'win32' ? 'uv.exe' : 'uv'), '', { mode: 0o755 })
   const dataDir = path.join(dir, 'data')
   const pythonDir = path.join(dataDir, 'runtime/python')
-  await fs.mkdir(path.join(pythonDir, 'bin'), { recursive: true })
-  const python = execFileSync('python3', ['-c', 'import sys; print(sys.executable)'], { encoding: 'utf8' }).trim()
-  await fs.symlink(python, path.join(pythonDir, 'bin/python'))
+  const pythonBin = path.join(pythonDir, process.platform === 'win32' ? 'Scripts/python.exe' : 'bin/python')
+  await fs.mkdir(path.dirname(pythonBin), { recursive: true })
+  await fs.writeFile(pythonBin, '', { mode: 0o755 })
   const lock = await fs.readFile(path.join(resources, 'python/requirements.lock'))
   await fs.writeFile(path.join(pythonDir, '.sparkaceharness-lock.json'), JSON.stringify({ sha256: createHash('sha256').update(lock).digest('hex') }))
   const workspace = path.join(dir, 'workspace')
   await fs.mkdir(workspace, { recursive: true })
   await fs.writeFile(path.join(dataDir, 'settings.json'), JSON.stringify({
-    model: { source: 'custom', baseUrl: `${modelServer.url}/v1`, modelId: 'mock', contextWindow: 8192, outputTokenLimit: 4096 },
+    model: { source: 'custom', baseUrl: `${modelServer.url}/v1`, modelId: 'mock', contextWindow: 131072, outputTokenLimit: 4096 },
     toolMode: 'full', workspace, disabledSkills: [],
   }))
   return SparkACEHarness.open({ dataDir, resourcesDir })
+}
+
+function sendSse(res, chunks) {
+  res.writeHead(200, { 'Content-Type': 'text/event-stream' })
+  for (const chunk of chunks) res.write(`data: ${JSON.stringify(chunk)}\n\n`)
+  res.end('data: [DONE]\n\n')
 }
 
 test('run limit verdicts cover steps and cumulative tokens with generous defaults', () => {
@@ -86,4 +93,156 @@ test('a streaming response is stopped at the wall-time ceiling and reported as a
   assert.equal(finished.limit, 'time')
   assert.notEqual(finished.stopped, true, 'a capped run is a failure, not a user stop')
   assert.match(finished.error, /上限/)
+})
+
+test('a multi-turn tool loop trips the step limit even when the provider emits no usage', async t => {
+  let requests = 0
+  const modelServer = await startServer((req, res) => {
+    req.resume()
+    req.on('end', () => {
+      const turn = ++requests
+      const callId = `call_${turn}`
+      // Turn 1 omits `usage` completely; turn 2 sends an all-zero placeholder. In both cases
+      // KernelEvents omits `message.usage`, so the step cap must count completed model turns directly.
+      sendSse(res, [
+        {
+          id: `chatcmpl-${turn}`, object: 'chat.completion.chunk', created: 1, model: 'mock',
+          choices: [{ index: 0, delta: { role: 'assistant', tool_calls: [{ index: 0, id: callId, type: 'function', function: { name: 'ls', arguments: '{}' } }] }, finish_reason: null }],
+        },
+        {
+          id: `chatcmpl-${turn}`, object: 'chat.completion.chunk', created: 1, model: 'mock',
+          choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }],
+          ...(turn === 2 ? { usage: { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 } } : {}),
+        },
+      ])
+    })
+  })
+  t.after(() => modelServer.close())
+  const engine = await preparedEngine(t, modelServer)
+  t.after(() => engine.close().catch(() => {}))
+  const workspace = path.join(await tempDir(t), 'ws')
+  await fs.mkdir(workspace, { recursive: true })
+  const conversation = await engine.createConversation({ workspace })
+  const events = []
+  for await (const event of engine.send({ conversationId: conversation.id, text: 'keep listing workspace', limits: { steps: 2 } })) events.push(event)
+  assert.equal(requests, 2, 'the run must stop after reaching the 2-step limit instead of continuing to turn 3')
+  assert.equal(events.filter(event => event.type === 'message.usage').length, 0, 'the mock provider emits no usage')
+  const finished = events.find(event => event.type === 'run.finished')
+  assert.ok(finished?.error, 'a step-capped run must finish with an error')
+  assert.equal(finished.code, 'HARNESS_RUN_LIMIT')
+  assert.equal(finished.limit, 'steps')
+  assert.notEqual(finished.stopped, true, 'a step-capped run is a failure, not a user stop')
+  assert.match(finished.error, /步数/)
+})
+
+test('completed model turns are not double-counted when the provider also reports usage', async t => {
+  let requests = 0
+  const modelServer = await startServer((req, res) => {
+    req.resume()
+    req.on('end', () => {
+      const turn = ++requests
+      if (turn === 1) {
+        sendSse(res, [
+          {
+            id: 'chatcmpl-1', object: 'chat.completion.chunk', created: 1, model: 'mock',
+            choices: [{ index: 0, delta: { role: 'assistant', tool_calls: [{ index: 0, id: 'call_1', type: 'function', function: { name: 'ls', arguments: '{}' } }] }, finish_reason: null }],
+          },
+          {
+            id: 'chatcmpl-1', object: 'chat.completion.chunk', created: 1, model: 'mock',
+            choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }],
+            usage: { prompt_tokens: 40, completion_tokens: 10, total_tokens: 50 },
+          },
+        ])
+        return
+      }
+      sendSse(res, [
+        {
+          id: 'chatcmpl-2', object: 'chat.completion.chunk', created: 1, model: 'mock',
+          choices: [{ index: 0, delta: { role: 'assistant', content: 'done' }, finish_reason: null }],
+        },
+        {
+          id: 'chatcmpl-2', object: 'chat.completion.chunk', created: 1, model: 'mock',
+          choices: [{ index: 0, delta: {}, finish_reason: 'stop' }],
+          usage: { prompt_tokens: 50, completion_tokens: 10, total_tokens: 60 },
+        },
+      ])
+    })
+  })
+  t.after(() => modelServer.close())
+  const engine = await preparedEngine(t, modelServer)
+  t.after(() => engine.close().catch(() => {}))
+  const workspace = path.join(await tempDir(t), 'ws')
+  await fs.mkdir(workspace, { recursive: true })
+  const conversation = await engine.createConversation({ workspace })
+  const events = []
+  // 2 model turns with usage reported on both: if steps were counted on both message_end and
+  // message.usage, 2 turns would count as 4 steps and prematurely trip steps: 3.
+  for await (const event of engine.send({ conversationId: conversation.id, text: 'list once and finish', limits: { steps: 3, tokens: 10_000 } })) events.push(event)
+  assert.equal(requests, 2)
+  assert.equal(events.filter(event => event.type === 'message.usage').length, 2)
+  const finished = events.find(event => event.type === 'run.finished')
+  assert.equal(finished?.error, undefined, 'two completed turns with usage must not trip a 3-step limit')
+})
+
+test('wall budget starts after shared Python preparation completes and still enforces the execution cap', async t => {
+  const modelServer = await startServer((req, res) => { req.resume(); res.writeHead(200); res.end() })
+  t.after(() => modelServer.close())
+  const engine = await preparedEngine(t, modelServer)
+  t.after(() => engine.close().catch(() => {}))
+  const workspace = path.join(await tempDir(t), 'ws')
+  await fs.mkdir(workspace, { recursive: true })
+
+  // Simulate one-time shared Python preparation taking longer than the execution wall cap (260 ms > 150 ms).
+  let prepareCalls = 0, prepareFinishedAt = 0
+  engine.python.ready = async () => 'pending-digest'
+  engine.python.prepare = async ({ onProgress } = {}) => {
+    prepareCalls++
+    onProgress?.('preparing test python')
+    await delay(260)
+    prepareFinishedAt = Date.now()
+    return engine.python
+  }
+
+  // 1) Setup exceeds wallMs (260 ms > 150 ms), yet fast execution (30 ms) completes cleanly without burning budget.
+  let seenAbortedAtStart = null
+  engine.harness = {
+    async *run({ signal }) {
+      seenAbortedAtStart = signal.aborted
+      await delay(30)
+      signal.throwIfAborted()
+    },
+  }
+  const conv1 = await engine.createConversation({ workspace })
+  const events1 = []
+  for await (const event of engine.send({ conversationId: conv1.id, text: 'fast execution after slow setup', limits: { wallMs: 150 } })) events1.push(event)
+  assert.equal(prepareCalls, 1)
+  assert.equal(seenAbortedAtStart, false, 'execution must start with an un-aborted signal even when setup exceeded wallMs')
+  assert.equal(events1.find(event => event.type === 'run.finished')?.error, undefined, 'setup time must not fail a fast execution turn')
+
+  // 2) Setup again takes 260 ms, then a stalled execution loop is stopped after ~150 ms of execution time.
+  let abortedDuringExecution = false
+  seenAbortedAtStart = null
+  engine.harness = {
+    async *run({ signal }) {
+      seenAbortedAtStart = signal.aborted
+      await new Promise((_, reject) => {
+        if (signal.aborted) return reject(signal.reason)
+        signal.addEventListener('abort', () => { abortedDuringExecution = true; reject(signal.reason) }, { once: true })
+      })
+    },
+  }
+  const conv2 = await engine.createConversation({ workspace })
+  const events2 = []
+  const startedAt = Date.now()
+  for await (const event of engine.send({ conversationId: conv2.id, text: 'stalled execution after slow setup', limits: { wallMs: 150 } })) events2.push(event)
+  const endedAt = Date.now()
+  const finished2 = events2.find(event => event.type === 'run.finished')
+  assert.equal(prepareCalls, 2)
+  assert.equal(seenAbortedAtStart, false, 'wall timer must not fire before execution begins')
+  assert.equal(abortedDuringExecution, true, 'wall timer must abort execution once the execution budget expires')
+  assert.ok(endedAt - prepareFinishedAt >= 120, `expected execution wall cap to run after setup (got ${endedAt - prepareFinishedAt} ms)`)
+  assert.ok(endedAt - startedAt >= 360, `expected setup + execution wall budget (got ${endedAt - startedAt} ms)`)
+  assert.equal(finished2?.code, 'HARNESS_RUN_LIMIT')
+  assert.equal(finished2?.limit, 'time')
+  assert.notEqual(finished2?.stopped, true)
 })

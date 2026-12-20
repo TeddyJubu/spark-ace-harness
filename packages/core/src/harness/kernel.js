@@ -59,7 +59,7 @@ export async function userResources(directory, { mcp = null, instructions = '', 
  * permissions and questions; `waitForInteraction(id)` resolves them.
  *
  * input: { directory, workspace, profile, providerKey, text, images, messageId, signal, skillBridge,
- *          systemPrompt, waitForInteraction, attachmentPaths, tokenScale, onPhase, attachSteering, resources }
+ *          systemPrompt, waitForInteraction, attachmentPaths, tokenScale, onPhase, onModelTurn, attachSteering, resources }
  * resources: { mcp: { config, auth, exposures } | null, instructions, promptTemplates } (see userResources)
  * profile: { modelId, modelName, baseUrl, contextWindow, outputTokenLimit, thinkingLevel, toolMode }
  */
@@ -224,7 +224,15 @@ export class AgentKernel {
           throw cause
         }
         if (event.type === 'compaction_end') process.waitForResponse()
-        if (event.type === 'message_end' && event.message?.role === 'assistant') lastError = ['stop', 'toolUse'].includes(event.message.stopReason) ? null : kernelModelError(event.message, profile)
+        if (event.type === 'message_end' && event.message?.role === 'assistant') {
+          lastError = ['stop', 'toolUse'].includes(event.message.stopReason) ? null : kernelModelError(event.message, profile)
+          // Count completed model turns independently of provider token usage (providers that omit
+          // usage or return an all-zero placeholder do not emit `message.usage`).
+          if (['stop', 'toolUse', 'length'].includes(event.message.stopReason)) {
+            input.onModelTurn?.({ stopReason: event.message.stopReason })
+            signal?.throwIfAborted()
+          }
+        }
         if (event.type === 'agent_settled') {
           if (event.aborted) throw new Error('SparkACEHarness 执行已中止')
           if (lastError) throw lastError

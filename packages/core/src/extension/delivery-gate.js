@@ -1,5 +1,5 @@
 import path from 'node:path'
-import { deliverableProblem, extractDates, recentDeliverables, spreadsheetArithmeticProblem, ungroundedDateProblem } from '../policy/delivery-check.js'
+import { characterCount, deliverableProblem, deliverableText, extractDates, recentDeliverables, scopedWholeFileCharacterLimits, spreadsheetArithmeticProblem, ungroundedDateProblem } from '../policy/delivery-check.js'
 import { workspaceFiles } from '../policy/task-coach.js'
 
 // Before the run settles, the files on disk are checked instead of the
@@ -59,6 +59,13 @@ export function registerDeliveryGate(kernel, { cwd = () => process.cwd() } = {})
     for (const file of published) {
       const problem = deliverableProblem(file) || spreadsheetArithmeticProblem(file) || ungroundedDateProblem(file, sourceEvidence)
       if (problem) findings.push(`${problem} Correct it, regenerate the file at the same path, and publish it with ${ARTIFACT_TOOL}.`)
+    }
+    // Enforce whole-file character limits only when explicitly scoped to a whole deliverable;
+    // section-scoped limits are skipped while section extraction is unavailable.
+    const textDeliverables = [...published].filter(file => /\.(?:docx|md|txt)$/i.test(file))
+    for (const [file, limit] of scopedWholeFileCharacterLimits(userPrompt, textDeliverables)) {
+      const count = characterCount(deliverableText(file))
+      if (count > limit) findings.push(`${path.basename(file)} has ${count} non-whitespace characters, exceeding the whole-file limit of ${limit}. Trim it to at most ${limit} characters, regenerate the file at the same path, and publish it with ${ARTIFACT_TOOL}.`)
     }
     // If the user explicitly asked to rename files directly (not preview-only) and no existing
     // workspace file changed on disk, remind the model before settling.

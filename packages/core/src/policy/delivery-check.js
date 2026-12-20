@@ -66,7 +66,7 @@ export function extractDates(text) {
   return { full, years, monthDays }
 }
 
-function deliverableText(file) {
+export function deliverableText(file) {
   const extension = path.extname(file).toLowerCase()
   try {
     if (extension === '.docx') {
@@ -78,9 +78,54 @@ function deliverableText(file) {
       const parts = officeParts(file, name => name === 'xl/sharedStrings.xml' || /^xl\/worksheets\/[^/]+\.xml$/.test(name))
       return Object.values(parts).map(buf => strFromU8(buf).replace(/<[^>]+>/g, ' ')).join(' ')
     }
-    if (['.md', '.csv'].includes(extension)) return new TextDecoder('utf-8', { fatal: true }).decode(fs.readFileSync(file))
+    if (['.md', '.csv', '.txt'].includes(extension)) return new TextDecoder('utf-8', { fatal: true }).decode(fs.readFileSync(file))
   } catch { return '' }
   return ''
+}
+
+// Only deterministic character limits ("不超过 330 字", "under 100 字", "within 500 chars") are parsed;
+// English word limits ("within 400 words") are intentionally excluded.
+const CHAR_LIMIT = /(?:不(?:得)?超(?:过)?|不(?:得)?多(?:于)?|限|最多|至多|within|max(?:imum)?|under|no more than|at most)\s*(\d{2,5})\s*(?:(?:个)?字|chars?|characters?)|(\d{2,5})\s*(?:个)?字(?:以内|以下|之内)/i
+const DELIVERABLE_NAME = /(?:[\w\u4e00-\u9fff.-]+[/\\])*[\w\u4e00-\u9fff.-]+\.(?:docx|md|txt)(?![a-z0-9])/gi
+// If a clause names a section or subpart outside a matched filename (for example
+// "Keep the 摘要 in report.docx under 100 字"), do not enforce that limit against the whole file
+// while section extraction is unavailable.
+const SECTION_SCOPE = /(?:摘要|概要|简介|引言|前言|导言|背景|正文|结论|总结|结语|附录|目录|标题|开头|结尾|首段|末段|每段|段落|小节|章节|部分|板块|栏目|条目|要点|概述|提要|第\s*[一二三四五六七八九十百\d]+\s*[章节节段部篇条]|\b(?:abstract|summary|intro(?:duction)?|overview|background|conclusion|appendix|section|chapter|paragraph|heading|title|bullet|body(?:\s+text)?|per\s+(?:section|paragraph|item)|part\s+\d+)\b)/i
+const WHOLE_FILE_SCOPE = /(?:全文|整篇|整份|整个(?:文件|文档|报告|说明)|总字数|\b(?:whole|entire|full)\s+(?:file|doc(?:ument)?|report|memo|note|text)\b)/i
+
+export const characterCount = text => (String(text || '').match(/\S/gu) || []).length
+
+/**
+ * Extracts whole-file character limits from `prompt` for the published text `files`.
+ * Only explicitly whole-file scoped limits are bound:
+ *  - a clause naming a deliverable file with no section/subpart qualifier outside that filename, or
+ *  - an explicit whole-file qualifier ("全文", "whole document", etc.) when exactly one text file exists.
+ * Section-scoped limits (e.g. "Keep the 摘要 in report.docx under 100 字") and unscoped limits are skipped.
+ */
+export function scopedWholeFileCharacterLimits(prompt, files) {
+  const limits = new Map()
+  if (typeof prompt !== 'string' || !prompt || !Array.isArray(files) || !files.length) return limits
+  const byName = new Map(files.map(file => [path.basename(file).toLowerCase(), file]))
+  for (const clause of prompt.split(/[。！？!?；;\n，,]+/)) {
+    const match = CHAR_LIMIT.exec(clause)
+    if (!match) continue
+    const limit = Number(match[1] || match[2])
+    if (!Number.isFinite(limit) || limit <= 0) continue
+    const mentioned = [...clause.matchAll(DELIVERABLE_NAME)]
+    const scopeText = mentioned.reduce((text, item) => text.replace(item[0], ' '), clause)
+    if (SECTION_SCOPE.test(scopeText)) continue
+    const targets = new Set()
+    if (mentioned.length) {
+      for (const item of mentioned) {
+        const resolved = byName.get(path.basename(item[0]).toLowerCase())
+        if (resolved) targets.add(resolved)
+      }
+    } else if (files.length === 1 && WHOLE_FILE_SCOPE.test(scopeText)) {
+      targets.add(files[0])
+    }
+    for (const file of targets) if (!limits.has(file) || limit < limits.get(file)) limits.set(file, limit)
+  }
+  return limits
 }
 
 /**

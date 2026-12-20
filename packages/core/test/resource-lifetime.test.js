@@ -53,7 +53,7 @@ test('a privacy worker spawn failure settles the worker and close() resolves', a
   }
   const service = createPrivacyService({
     spawnWorker,
-    savedSettings: { backend: 'api', pipeline: 'harness', python: '/bin/sh', baseModel: '', modelPackage: '', tokenizerPath: '', runtime: '', device: 'auto' },
+    savedSettings: { backend: 'api', pipeline: 'harness', python: process.execPath, baseModel: '', modelPackage: '', tokenizerPath: '', runtime: '', device: 'auto' },
     resolveApi: () => ({ status: 'ok', baseUrl: 'http://127.0.0.1:1/v1', model: 'synthetic', apiKey: '', protocol: 'chat_completions', revisionKey: 'rev-1' }),
   })
   const revision = service.readSettings().revision

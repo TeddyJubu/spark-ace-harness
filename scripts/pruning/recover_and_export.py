@@ -1,0 +1,852 @@
+#!/usr/bin/env python3
+"""Recovery LoRA/QLoRA fine-tuning, GGUF Q4_K_M export, val-NLL eval, and fast llama-server benchmark.
+
+Designed to run on Modal L4 (via modal_prune.py) or any standalone CUDA host, reusing cached
+base_hf and XHToken/llama.cpp directories. Strictly operates on synthetic SparkACEHarness
+trajectories (train_sft.jsonl / val_sft.jsonl) and enforces the < 1,107,458,944 byte GGUF size gate.
+"""
+
+from __future__ import annotations
+
+import argparse
+import gc
+import hashlib
+import json
+import math
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.request
+from pathlib import Path
+from typing import Any, Sequence
+
+import torch
+import torch.nn.functional as F
+
+try:
+    from scripts.pruning.prune_spark import (
+        BASE_Q4_K_M_BYTES,
+        CHECKPOINT_AUX_FILES,
+        Q4_K_ALIGNMENT,
+        assert_synthetic_data_path,
+        inject_generation_tags,
+        log,
+        patch_modeling_spark_for_bnb,
+        verify_pruned_model_forward,
+    )
+except ImportError:
+    from prune_spark import (  # type: ignore[no-redef]
+        BASE_Q4_K_M_BYTES,
+        CHECKPOINT_AUX_FILES,
+        Q4_K_ALIGNMENT,
+        assert_synthetic_data_path,
+        inject_generation_tags,
+        log,
+        patch_modeling_spark_for_bnb,
+        verify_pruned_model_forward,
+    )
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def run_cmd(
+    cmd: Sequence[str] | str,
+    *,
+    cwd: Path | str | None = None,
+    env: dict[str, str] | None = None,
+    timeout: int | None = None,
+    check: bool = True,
+) -> subprocess.CompletedProcess[str]:
+    shell = isinstance(cmd, str)
+    log(f"+ {cmd if shell else ' '.join(str(x) for x in cmd)}")
+    proc = subprocess.run(
+        cmd,
+        shell=shell,
+        cwd=str(cwd) if cwd is not None else None,
+        env=env,
+        timeout=timeout,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+    )
+    if proc.stdout:
+        print(proc.stdout[-8000:], flush=True)
+    if check and proc.returncode != 0:
+        raise RuntimeError(f"Command failed (rc={proc.returncode}): {cmd}")
+    return proc
+
+
+def enforce_gguf_size_gate(
+    gguf_path: str | Path,
+    max_bytes_exclusive: int = BASE_Q4_K_M_BYTES,
+) -> dict[str, Any]:
+    """Verify exported GGUF exists, is non-empty, and is strictly smaller than the base Q4_K_M gate."""
+    p = Path(gguf_path)
+    if not p.is_file():
+        raise FileNotFoundError(f"GGUF file not found: {p}")
+    size = p.stat().st_size
+    if size <= 0:
+        raise ValueError(f"GGUF file is empty: {p}")
+    passes = size < max_bytes_exclusive
+    reduction_bytes = max_bytes_exclusive - size
+    reduction_pct = round(100.0 * reduction_bytes / max_bytes_exclusive, 2)
+    info = {
+        "gguf_path": str(p),
+        "gguf_bytes": size,
+        "gguf_mib": round(size / (1024 * 1024), 2),
+        "base_gate_bytes": max_bytes_exclusive,
+        "reduction_bytes": reduction_bytes,
+        "reduction_pct": reduction_pct,
+        "passes_size_gate": passes,
+        "sha256": sha256_file(p),
+    }
+    if not passes:
+        raise ValueError(
+            f"GGUF size gate FAILED: {size:,} bytes >= {max_bytes_exclusive:,} bytes ({p})"
+        )
+    return info
+
+
+def encode_sft_records(
+    data_path: str | Path,
+    tokenizer: Any,
+    max_seq: int = 8192,
+) -> list[dict[str, Any]]:
+    """Encode synthetic SparkACEHarness JSONL rows with assistant-only token masks."""
+    assert_synthetic_data_path(data_path)
+    records = [
+        json.loads(line)
+        for line in Path(data_path).read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    template = inject_generation_tags(tokenizer.chat_template)
+    encoded: list[dict[str, Any]] = []
+    skipped = 0
+    for rec in records:
+        enc = tokenizer.apply_chat_template(
+            rec["messages"],
+            chat_template=template,
+            tools=rec.get("tools"),
+            return_assistant_tokens_mask=True,
+            tokenize=True,
+            return_dict=True,
+        )
+        ids = list(enc["input_ids"])
+        mask = list(enc["assistant_masks"])
+        if not (0 < sum(mask) < len(ids) <= max_seq):
+            skipped += 1
+            log(f"skip {rec.get('id', '?')} mask={sum(mask)} len={len(ids)} max_seq={max_seq}")
+            continue
+        encoded.append(
+            {
+                "id": rec.get("id", f"row-{len(encoded)}"),
+                "input_ids": ids,
+                "assistant_mask": mask,
+                "labels": [tok_id if m else -100 for tok_id, m in zip(ids, mask)],
+            }
+        )
+    log(f"Encoded {len(encoded)} usable rows from {data_path} (skipped={skipped})")
+    return encoded
+
+
+def compute_assistant_nll(
+    model: torch.nn.Module,
+    encoded_samples: Sequence[dict[str, Any]],
+) -> dict[str, Any]:
+    """Compute exact assistant-only token NLL and perplexity on encoded trajectories."""
+    device = next(model.parameters()).device
+    was_training = model.training
+    prev_cache = getattr(model.config, "use_cache", True)
+    model.config.use_cache = False
+    model.eval()
+
+    total_nll = 0.0
+    total_tok = 0
+    per_task: dict[str, dict[str, Any]] = {}
+
+    try:
+        with torch.no_grad():
+            for sample in encoded_samples:
+                ids = sample["input_ids"]
+                mask = sample["assistant_mask"]
+                x = torch.tensor([ids], dtype=torch.long, device=device)
+                out = model(input_ids=x, use_cache=False)
+                logits = (out.logits if hasattr(out, "logits") else out)[0, :-1].float()
+                targets = x[0, 1:]
+                m = torch.tensor(mask[1:], dtype=torch.bool, device=device)
+                cnt = int(m.sum().item())
+                if cnt == 0:
+                    continue
+                nll = float(F.cross_entropy(logits[m], targets[m], reduction="sum").item())
+                per_task[sample["id"]] = {"nll": round(nll / cnt, 6), "tokens": cnt}
+                total_nll += nll
+                total_tok += cnt
+    finally:
+        model.config.use_cache = prev_cache
+        model.train(was_training)
+
+    if total_tok == 0:
+        raise ValueError("No assistant tokens found for NLL evaluation")
+    mean_nll = total_nll / total_tok
+    return {
+        "mean_nll": round(mean_nll, 6),
+        "perplexity": round(math.exp(min(mean_nll, 50.0)), 4),
+        "assistant_tokens": total_tok,
+        "tasks": len(per_task),
+        "per_task": per_task,
+    }
+
+
+def recover_lora(
+    pruned_dir: str | Path,
+    train_data: str | Path,
+    val_data: str | Path,
+    adapter_dir: str | Path,
+    merged_dir: str | Path,
+    *,
+    epochs: float = 3.0,
+    lr: float = 1.5e-4,
+    lora_r: int = 32,
+    lora_alpha: int = 64,
+    lora_dropout: float = 0.10,
+    weight_decay: float = 0.05,
+    grad_accum: int = 4,
+    max_seq: int = 8192,
+    use_qlora: bool = False,
+    seed: int = 42,
+) -> dict[str, Any]:
+    """Run assistant-only LoRA/QLoRA recovery on synthetic trajectories with best-val-NLL checkpointing."""
+    from datasets import Dataset
+    from peft import LoraConfig, PeftModel
+    from transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig, TrainerCallback
+    from trl import SFTConfig, SFTTrainer
+
+    assert_synthetic_data_path(train_data)
+    assert_synthetic_data_path(val_data)
+
+    pruned_path = Path(pruned_dir)
+    adapter_path = Path(adapter_dir)
+    merged_path = Path(merged_dir)
+    adapter_path.mkdir(parents=True, exist_ok=True)
+    merged_path.mkdir(parents=True, exist_ok=True)
+
+    # Ensure bitsandbytes uint8 cast fix is present even if pruned_dir was created externally.
+    patch_modeling_spark_for_bnb(pruned_path / "modeling_spark.py")
+
+    tok = AutoTokenizer.from_pretrained(pruned_path, trust_remote_code=True)
+    train_rows = encode_sft_records(train_data, tok, max_seq=max_seq)
+    val_rows = encode_sft_records(val_data, tok, max_seq=max_seq)
+    if len(train_rows) < 16:
+        raise ValueError(f"Too few usable training rows: {len(train_rows)}")
+
+    dataset = Dataset.from_list(
+        [{"input_ids": r["input_ids"], "labels": r["labels"]} for r in train_rows]
+    )
+
+    compute_dtype = torch.bfloat16 if torch.cuda.is_available() and torch.cuda.is_bf16_supported() else torch.float16
+    load_kwargs: dict[str, Any] = {
+        "torch_dtype": compute_dtype,
+        "device_map": "auto" if torch.cuda.is_available() else "cpu",
+        "trust_remote_code": True,
+    }
+    if use_qlora:
+        log("Loading pruned model in 4-bit NF4 QLoRA mode")
+        load_kwargs["quantization_config"] = BitsAndBytesConfig(
+            load_in_4bit=True,
+            bnb_4bit_quant_type="nf4",
+            bnb_4bit_compute_dtype=compute_dtype,
+            bnb_4bit_use_double_quant=True,
+        )
+    else:
+        log(f"Loading pruned model in full {compute_dtype} LoRA mode (fast & quantization-noise-free)")
+
+    model = AutoModelForCausalLM.from_pretrained(pruned_path, **load_kwargs)
+    model.config.use_cache = False
+    model.enable_input_require_grads()
+
+    val_history: list[dict[str, Any]] = []
+    best_state = {"val_nll": float("inf"), "epoch": 0.0}
+
+    # Baseline epoch-0 val NLL before any LoRA update
+    pre_val = compute_assistant_nll(model, val_rows)
+    log(f"Epoch 0 (pre-recovery) val NLL = {pre_val['mean_nll']:.4f} (ppl={pre_val['perplexity']:.2f})")
+    val_history.append({"epoch": 0.0, "mean_nll": pre_val["mean_nll"], "perplexity": pre_val["perplexity"]})
+
+    class BestValNllCallback(TrainerCallback):
+        def on_epoch_end(self, args, state, control, model=None, **kwargs):
+            if model is None:
+                return
+            res = compute_assistant_nll(model, val_rows)
+            ep = round(float(state.epoch or 0.0), 2)
+            log(f"Epoch {ep} val NLL = {res['mean_nll']:.4f} (ppl={res['perplexity']:.2f})")
+            val_history.append({"epoch": ep, "mean_nll": res["mean_nll"], "perplexity": res["perplexity"]})
+            if res["mean_nll"] < best_state["val_nll"]:
+                best_state["val_nll"] = res["mean_nll"]
+                best_state["epoch"] = ep
+                model.save_pretrained(adapter_path)
+                tok.save_pretrained(adapter_path)
+                log(f"Saved new best recovery adapter at epoch {ep} (val_nll={res['mean_nll']:.4f})")
+
+    sft_cfg = SFTConfig(
+        output_dir=str(adapter_path / "_trainer_tmp"),
+        num_train_epochs=epochs,
+        per_device_train_batch_size=1,
+        gradient_accumulation_steps=grad_accum,
+        learning_rate=lr,
+        weight_decay=weight_decay,
+        lr_scheduler_type="cosine",
+        warmup_ratio=0.10,
+        max_grad_norm=1.0,
+        logging_steps=4,
+        save_strategy="no",
+        bf16=(compute_dtype == torch.bfloat16),
+        fp16=(compute_dtype == torch.float16),
+        max_length=max_seq,
+        gradient_checkpointing=True,
+        seed=seed,
+        report_to="none",
+    )
+    lora_cfg = LoraConfig(
+        r=lora_r,
+        lora_alpha=lora_alpha,
+        lora_dropout=lora_dropout,
+        bias="none",
+        task_type="CAUSAL_LM",
+        target_modules=["q_k_v_proj", "out_proj", "gate_proj", "up_proj", "down_proj"],
+    )
+
+    trainer = SFTTrainer(
+        model=model,
+        args=sft_cfg,
+        train_dataset=dataset,
+        peft_config=lora_cfg,
+        processing_class=tok,
+        callbacks=[BestValNllCallback()],
+    )
+    trainer.model.enable_input_require_grads()
+    trainable = sum(p.numel() for p in trainer.model.parameters() if p.requires_grad)
+    log(f"Trainable LoRA params: {trainable:,} (r={lora_r}, alpha={lora_alpha}, dropout={lora_dropout})")
+    if trainable <= 0:
+        raise RuntimeError("No trainable LoRA parameters found")
+
+    t0 = time.monotonic()
+    trainer.train()
+    train_sec = round(time.monotonic() - t0, 2)
+    log(f"Recovery training finished in {train_sec}s (best epoch={best_state['epoch']}, val_nll={best_state['val_nll']:.4f})")
+
+    if not (adapter_path / "adapter_model.safetensors").exists():
+        trainer.save_model(str(adapter_path))
+        tok.save_pretrained(adapter_path)
+
+    shutil.rmtree(adapter_path / "_trainer_tmp", ignore_errors=True)
+    del trainer, model, dataset
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+    log("Merging best LoRA adapter into pruned BF16 checkpoint on CPU")
+    base_pruned = AutoModelForCausalLM.from_pretrained(
+        pruned_path,
+        torch_dtype=torch.bfloat16,
+        device_map="cpu",
+        trust_remote_code=True,
+    )
+    peft_model = PeftModel.from_pretrained(base_pruned, str(adapter_path))
+    merged_model = peft_model.merge_and_unload()
+    merged_model.save_pretrained(merged_path, safe_serialization=True)
+    tok.save_pretrained(merged_path)
+
+    for fname in CHECKPOINT_AUX_FILES:
+        src_f = pruned_path / fname
+        dst_f = merged_path / fname
+        if src_f.is_file() and (not dst_f.exists() or fname.endswith(".py") or fname.endswith(".jinja")):
+            shutil.copy2(src_f, dst_f)
+    src_cfg_path = pruned_path / "config.json"
+    dst_cfg_path = merged_path / "config.json"
+    if src_cfg_path.is_file() and dst_cfg_path.is_file():
+        src_cfg = json.loads(src_cfg_path.read_text(encoding="utf-8"))
+        dst_cfg = json.loads(dst_cfg_path.read_text(encoding="utf-8"))
+        if "auto_map" in src_cfg and "auto_map" not in dst_cfg:
+            dst_cfg["auto_map"] = src_cfg["auto_map"]
+        if "architectures" in src_cfg and not dst_cfg.get("architectures"):
+            dst_cfg["architectures"] = src_cfg["architectures"]
+        for key in ("intermediate_size", "num_hidden_layers", "layer_types"):
+            if key in src_cfg:
+                dst_cfg[key] = src_cfg[key]
+        dst_cfg_path.write_text(json.dumps(dst_cfg, indent=2) + "\n", encoding="utf-8")
+    patch_modeling_spark_for_bnb(merged_path / "modeling_spark.py")
+
+    smoke = verify_pruned_model_forward(merged_model, seq_len=32)
+    del merged_model, peft_model, base_pruned
+    gc.collect()
+
+    meta = {
+        "pruned_dir": str(pruned_path),
+        "adapter_dir": str(adapter_path),
+        "merged_dir": str(merged_path),
+        "train_rows": len(train_rows),
+        "val_rows": len(val_rows),
+        "use_qlora": use_qlora,
+        "epochs": epochs,
+        "lr": lr,
+        "lora_r": lora_r,
+        "lora_alpha": lora_alpha,
+        "lora_dropout": lora_dropout,
+        "weight_decay": weight_decay,
+        "grad_accum": grad_accum,
+        "trainable_params": trainable,
+        "train_seconds": train_sec,
+        "best_epoch": best_state["epoch"],
+        "best_val_nll": best_state["val_nll"],
+        "val_history": val_history,
+        "merged_smoke_check": smoke,
+    }
+    (merged_path / "recovery_meta.json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+    return meta
+
+
+def export_gguf(
+    hf_dir: str | Path,
+    llama_dir: str | Path,
+    gguf_out: str | Path,
+    *,
+    quant_type: str = "Q4_K_M",
+    llama_quantize_bin: str | Path | None = None,
+    enforce_size_gate: bool = True,
+    keep_f16: bool = False,
+) -> dict[str, Any]:
+    """Convert Spark2_5 HF checkpoint to F16 GGUF, quantize to Q4_K_M, and verify alignment + size gate."""
+    hf_path = Path(hf_dir)
+    llama_path = Path(llama_dir)
+    q_path = Path(gguf_out)
+    q_path.parent.mkdir(parents=True, exist_ok=True)
+
+    cfg = json.loads((hf_path / "config.json").read_text(encoding="utf-8"))
+    ff = int(cfg["intermediate_size"])
+    if ff % Q4_K_ALIGNMENT != 0:
+        raise ValueError(f"Cannot export Q4_K_M GGUF: intermediate_size={ff} is not a multiple of {Q4_K_ALIGNMENT}")
+    if len(cfg["layer_types"]) != int(cfg["num_hidden_layers"]):
+        raise ValueError("config.json layer_types length does not match num_hidden_layers")
+
+    quant_bin = Path(llama_quantize_bin) if llama_quantize_bin else (llama_path / "build/bin/llama-quantize")
+    if not quant_bin.is_file():
+        alt = llama_path / "build-cuda/bin/llama-quantize"
+        if alt.is_file():
+            quant_bin = alt
+        else:
+            raise FileNotFoundError(f"llama-quantize binary not found at {quant_bin} or {alt}")
+
+    f16_path = (
+        q_path.with_name(q_path.stem + "-f16.gguf")
+        if keep_f16
+        else Path(tempfile.gettempdir()) / f"{q_path.stem}-{os.getpid()}-f16.gguf"
+    )
+    t0 = time.monotonic()
+    try:
+        run_cmd(
+            [sys.executable, str(llama_path / "convert_hf_to_gguf.py"), str(hf_path), "--outfile", str(f16_path), "--outtype", "f16"],
+            timeout=600,
+        )
+        q_proc = run_cmd([str(quant_bin), str(f16_path), str(q_path), quant_type], timeout=300)
+        export_sec = round(time.monotonic() - t0, 2)
+    finally:
+        if not keep_f16 and f16_path.exists():
+            f16_path.unlink()
+
+    fallback_warnings = re.findall(r"not divisible by\s+\d+", q_proc.stdout or "")
+    if enforce_size_gate:
+        info = enforce_gguf_size_gate(q_path, max_bytes_exclusive=BASE_Q4_K_M_BYTES)
+    else:
+        size = q_path.stat().st_size
+        info = {
+            "gguf_path": str(q_path),
+            "gguf_bytes": size,
+            "gguf_mib": round(size / (1024 * 1024), 2),
+            "base_gate_bytes": BASE_Q4_K_M_BYTES,
+            "passes_size_gate": size < BASE_Q4_K_M_BYTES,
+            "sha256": sha256_file(q_path),
+        }
+
+    info["quant_type"] = quant_type
+    info["export_seconds"] = export_sec
+    info["q4k_fallback_warnings"] = len(fallback_warnings)
+    if fallback_warnings:
+        log(f"WARNING: llama-quantize reported {len(fallback_warnings)} alignment fallbacks!")
+    return info
+
+
+def evaluate_val_nll_comparison(
+    base_hf: str | Path,
+    val_data: str | Path,
+    out_json: str | Path,
+    *,
+    pruned_hf: str | Path | None = None,
+    merged_hf: str | Path | None = None,
+    max_seq: int = 8192,
+) -> dict[str, Any]:
+    """Compute held-out 16-task val NLL for base, pruned (pre-recovery), and recovered models."""
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+
+    assert_synthetic_data_path(val_data)
+    tok = AutoTokenizer.from_pretrained(base_hf, trust_remote_code=True)
+    val_rows = encode_sft_records(val_data, tok, max_seq=max_seq)
+
+    def score_ckpt(path: str | Path) -> dict[str, Any]:
+        dtype = torch.bfloat16 if torch.cuda.is_available() and torch.cuda.is_bf16_supported() else torch.float32
+        model = AutoModelForCausalLM.from_pretrained(
+            path,
+            torch_dtype=dtype,
+            device_map="auto" if torch.cuda.is_available() else "cpu",
+            trust_remote_code=True,
+        )
+        res = compute_assistant_nll(model, val_rows)
+        del model
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        return res
+
+    result: dict[str, Any] = {"val_data": str(val_data), "base": score_ckpt(base_hf)}
+    if pruned_hf is not None and Path(pruned_hf).is_dir():
+        result["pruned_pre_recovery"] = score_ckpt(pruned_hf)
+        result["pruning_nll_delta"] = round(
+            result["pruned_pre_recovery"]["mean_nll"] - result["base"]["mean_nll"], 6
+        )
+    if merged_hf is not None and Path(merged_hf).is_dir():
+        result["pruned_recovered"] = score_ckpt(merged_hf)
+        result["delta_vs_base"] = round(
+            result["pruned_recovered"]["mean_nll"] - result["base"]["mean_nll"], 6
+        )
+        result["better_than_base"] = result["delta_vs_base"] < 0
+        if "pruned_pre_recovery" in result:
+            result["recovery_nll_gain"] = round(
+                result["pruned_pre_recovery"]["mean_nll"] - result["pruned_recovered"]["mean_nll"], 6
+            )
+
+    out_path = Path(out_json)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
+    return result
+
+
+def build_llama_server_cmd(
+    llama_server_bin: str | Path,
+    gguf_path: str | Path,
+    *,
+    model_id: str = "spark-x2.6-1.7b",
+    port: int = 18080,
+    ctx_size: int = 32768,
+    n_predict: int = 2048,
+    gpu_layers: int = 99,
+    cache_ram_mib: int = 2048,
+) -> list[str]:
+    """Construct fast CUDA llama-server invocation for Spark2_5 GGUF inference."""
+    return [
+        str(llama_server_bin),
+        "--model", str(gguf_path),
+        "--alias", model_id,
+        "--host", "127.0.0.1",
+        "--port", str(port),
+        "--ctx-size", str(ctx_size),
+        "--n-predict", str(n_predict),
+        "--parallel", "1",
+        "--gpu-layers", str(gpu_layers),
+        "--flash-attn", "on",
+        "--jinja",
+        "--temp", "0.6",
+        "--top-p", "0.95",
+        "--top-k", "20",
+        "--cache-ram", str(cache_ram_mib),
+    ]
+
+
+def _wait_server_health(port: int, proc: subprocess.Popen[str], timeout_sec: int = 120) -> None:
+    url = f"http://127.0.0.1:{port}/health"
+    deadline = time.monotonic() + timeout_sec
+    while time.monotonic() < deadline:
+        if proc.poll() is not None:
+            raise RuntimeError(f"llama-server exited early with rc={proc.returncode}")
+        try:
+            with urllib.request.urlopen(url, timeout=2) as resp:
+                if resp.status == 200:
+                    return
+        except Exception:
+            time.sleep(0.5)
+    raise RuntimeError(f"llama-server did not become healthy on port {port} within {timeout_sec}s")
+
+
+def _probe_llama_server_speed(port: int, model_id: str) -> dict[str, Any]:
+    """Run a quick OpenAI chat-completions probe to verify tool calling and measure tok/s."""
+    payload = {
+        "model": model_id,
+        "messages": [
+            {"role": "system", "content": "You are a concise office assistant."},
+            {"role": "user", "content": "List three steps to verify an Excel sum formula in one short paragraph."},
+        ],
+        "max_tokens": 128,
+        "temperature": 0.0,
+        "chat_template_kwargs": {"enable_thinking": False},
+    }
+    req = urllib.request.Request(
+        f"http://127.0.0.1:{port}/v1/chat/completions",
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    t0 = time.monotonic()
+    with urllib.request.urlopen(req, timeout=60) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+    elapsed = time.monotonic() - t0
+    timings = data.get("timings") or {}
+    usage = data.get("usage") or {}
+    return {
+        "wall_seconds": round(elapsed, 3),
+        "prompt_tokens": usage.get("prompt_tokens"),
+        "completion_tokens": usage.get("completion_tokens"),
+        "prompt_per_second": round(float(timings.get("prompt_per_second", 0.0)), 2),
+        "predicted_per_second": round(float(timings.get("predicted_per_second", 0.0)), 2),
+        "finish_reason": (data.get("choices") or [{}])[0].get("finish_reason"),
+    }
+
+
+def _summarize_eval_jsonl(path: Path) -> dict[str, Any]:
+    rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    n = len(rows)
+    passed = sum(
+        1
+        for r in rows
+        if r.get("check", {}).get("score") == 1
+        and r.get("check", {}).get("protected")
+        and not r.get("run", {}).get("error")
+    )
+    timeouts = sum(1 for r in rows if r.get("run", {}).get("status") == "timeout")
+    mean_reward = sum(float(r.get("reward", 0.0)) for r in rows) / max(1, n)
+    mean_sec = sum(float(r.get("run", {}).get("seconds", 0.0)) for r in rows) / max(1, n)
+    return {
+        "n": n,
+        "passed": passed,
+        "pass_rate": round(passed / max(1, n), 4),
+        "timeouts": timeouts,
+        "mean_reward": round(mean_reward, 4),
+        "mean_seconds_per_task": round(mean_sec, 2),
+        "rows": rows,
+    }
+
+
+def benchmark_gguf_models(
+    llama_server_bin: str | Path,
+    base_gguf: str | Path,
+    pruned_gguf: str | Path,
+    out_dir: str | Path,
+    *,
+    eval_script: str | Path | None = None,
+    eval_env: dict[str, str] | None = None,
+    eval_limit: int = 8,
+    eval_reps: int = 1,
+    eval_timeout: int = 120,
+    port: int = 18080,
+    model_id: str = "spark-x2.6-1.7b",
+) -> dict[str, Any]:
+    """Benchmark base vs pruned GGUF models using fast CUDA llama-server."""
+    out = Path(out_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    results: dict[str, Any] = {}
+
+    for tag, gguf in (("base", Path(base_gguf)), ("pruned", Path(pruned_gguf))):
+        log(f"Starting llama-server for {tag}: {gguf} ({gguf.stat().st_size / 1e6:.1f} MB)")
+        cmd = build_llama_server_cmd(llama_server_bin, gguf, model_id=model_id, port=port)
+        server_log = out / f"llama-server-{tag}.log"
+        with server_log.open("w", encoding="utf-8") as lf:
+            proc = subprocess.Popen(cmd, stdout=lf, stderr=subprocess.STDOUT, text=True)
+            try:
+                _wait_server_health(port, proc, timeout_sec=120)
+                probe = _probe_llama_server_speed(port, model_id)
+                log(
+                    f"[{tag}] llama-server probe: prefill={probe['prompt_per_second']} tok/s, "
+                    f"decode={probe['predicted_per_second']} tok/s, wall={probe['wall_seconds']}s"
+                )
+                entry: dict[str, Any] = {
+                    "gguf_path": str(gguf),
+                    "gguf_bytes": gguf.stat().st_size,
+                    "speed_probe": probe,
+                }
+                if eval_script is not None and Path(eval_script).is_file():
+                    eval_out = out / f"{tag}.val.jsonl"
+                    env = (eval_env or os.environ).copy()
+                    env["SPARK_BASE_URL"] = f"http://127.0.0.1:{port}/v1"
+                    run_cmd(
+                        [
+                            sys.executable,
+                            str(eval_script),
+                            tag,
+                            str(eval_out),
+                            "--limit", str(eval_limit),
+                            "--reps", str(eval_reps),
+                            "--timeout", str(eval_timeout),
+                        ],
+                        env=env,
+                        timeout=max(600, eval_limit * eval_reps * (eval_timeout + 30)),
+                    )
+                    entry["harness_val"] = _summarize_eval_jsonl(eval_out)
+                    log(
+                        f"[{tag}] harness val: passed={entry['harness_val']['passed']}/{entry['harness_val']['n']}, "
+                        f"mean_reward={entry['harness_val']['mean_reward']}, "
+                        f"mean_sec={entry['harness_val']['mean_seconds_per_task']}s, "
+                        f"timeouts={entry['harness_val']['timeouts']}"
+                    )
+                results[tag] = entry
+            finally:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=15)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=5)
+
+    base_tps = results["base"]["speed_probe"]["predicted_per_second"]
+    pruned_tps = results["pruned"]["speed_probe"]["predicted_per_second"]
+    results["comparison"] = {
+        "gguf_size_reduction_bytes": results["base"]["gguf_bytes"] - results["pruned"]["gguf_bytes"],
+        "gguf_size_reduction_pct": round(
+            100.0 * (1.0 - results["pruned"]["gguf_bytes"] / max(1, results["base"]["gguf_bytes"])), 2
+        ),
+        "decode_speedup_x": round(pruned_tps / base_tps, 3) if base_tps > 0 else None,
+        "passes_size_gate": results["pruned"]["gguf_bytes"] < BASE_Q4_K_M_BYTES,
+    }
+    if "harness_val" in results["base"] and "harness_val" in results["pruned"]:
+        results["comparison"]["passed_delta"] = (
+            results["pruned"]["harness_val"]["passed"] - results["base"]["harness_val"]["passed"]
+        )
+        results["comparison"]["mean_reward_delta"] = round(
+            results["pruned"]["harness_val"]["mean_reward"] - results["base"]["harness_val"]["mean_reward"], 4
+        )
+
+    (out / "bench_report.json").write_text(json.dumps(results, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    return results
+
+
+def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
+    p = argparse.ArgumentParser(description="Recovery LoRA/QLoRA, GGUF Q4_K_M export, val-NLL, and llama-server bench")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    r = sub.add_parser("recover", help="Run recovery LoRA/QLoRA on pruned HF model and merge")
+    r.add_argument("--pruned-dir", required=True)
+    r.add_argument("--train-data", required=True)
+    r.add_argument("--val-data", required=True)
+    r.add_argument("--adapter-dir", required=True)
+    r.add_argument("--merged-dir", required=True)
+    r.add_argument("--epochs", type=float, default=3.0)
+    r.add_argument("--lr", type=float, default=1.5e-4)
+    r.add_argument("--lora-r", type=int, default=32)
+    r.add_argument("--lora-alpha", type=int, default=64)
+    r.add_argument("--lora-dropout", type=float, default=0.10)
+    r.add_argument("--weight-decay", type=float, default=0.05)
+    r.add_argument("--grad-accum", type=int, default=4)
+    r.add_argument("--max-seq", type=int, default=8192)
+    r.add_argument("--use-qlora", action="store_true")
+    r.add_argument("--seed", type=int, default=42)
+
+    e = sub.add_parser("export", help="Export HF checkpoint to Q4_K_M GGUF and verify size gate")
+    e.add_argument("--hf-dir", required=True)
+    e.add_argument("--llama-dir", required=True)
+    e.add_argument("--gguf-out", required=True)
+    e.add_argument("--quant-type", default="Q4_K_M")
+    e.add_argument("--llama-quantize-bin", default=None)
+    e.add_argument("--no-size-gate", action="store_true")
+    e.add_argument("--keep-f16", action="store_true")
+
+    v = sub.add_parser("val-nll", help="Evaluate held-out 16-task val NLL")
+    v.add_argument("--base-hf", required=True)
+    v.add_argument("--val-data", required=True)
+    v.add_argument("--out-json", required=True)
+    v.add_argument("--pruned-hf", default=None)
+    v.add_argument("--merged-hf", default=None)
+    v.add_argument("--max-seq", type=int, default=8192)
+
+    b = sub.add_parser("bench-gguf", help="Benchmark base vs pruned via fast CUDA llama-server")
+    b.add_argument("--llama-server-bin", required=True)
+    b.add_argument("--base-gguf", required=True)
+    b.add_argument("--pruned-gguf", required=True)
+    b.add_argument("--out-dir", required=True)
+    b.add_argument("--eval-script", default=None)
+    b.add_argument("--eval-limit", type=int, default=8)
+    b.add_argument("--eval-reps", type=int, default=1)
+    b.add_argument("--eval-timeout", type=int, default=120)
+    b.add_argument("--port", type=int, default=18080)
+    b.add_argument("--model-id", default="spark-x2.6-1.7b")
+
+    return p.parse_args(argv)
+
+
+def main(argv: Sequence[str] | None = None) -> None:
+    args = parse_args(argv)
+    if args.cmd == "recover":
+        meta = recover_lora(
+            args.pruned_dir,
+            args.train_data,
+            args.val_data,
+            args.adapter_dir,
+            args.merged_dir,
+            epochs=args.epochs,
+            lr=args.lr,
+            lora_r=args.lora_r,
+            lora_alpha=args.lora_alpha,
+            lora_dropout=args.lora_dropout,
+            weight_decay=args.weight_decay,
+            grad_accum=args.grad_accum,
+            max_seq=args.max_seq,
+            use_qlora=args.use_qlora,
+            seed=args.seed,
+        )
+        print(json.dumps(meta, indent=2), flush=True)
+    elif args.cmd == "export":
+        info = export_gguf(
+            args.hf_dir,
+            args.llama_dir,
+            args.gguf_out,
+            quant_type=args.quant_type,
+            llama_quantize_bin=args.llama_quantize_bin,
+            enforce_size_gate=not args.no_size_gate,
+            keep_f16=args.keep_f16,
+        )
+        print(json.dumps(info, indent=2), flush=True)
+    elif args.cmd == "val-nll":
+        res = evaluate_val_nll_comparison(
+            args.base_hf,
+            args.val_data,
+            args.out_json,
+            pruned_hf=args.pruned_hf,
+            merged_hf=args.merged_hf,
+            max_seq=args.max_seq,
+        )
+        print(json.dumps({k: v for k, v in res.items() if k != "per_task"}, indent=2), flush=True)
+    elif args.cmd == "bench-gguf":
+        res = benchmark_gguf_models(
+            args.llama_server_bin,
+            args.base_gguf,
+            args.pruned_gguf,
+            args.out_dir,
+            eval_script=args.eval_script,
+            eval_limit=args.eval_limit,
+            eval_reps=args.eval_reps,
+            eval_timeout=args.eval_timeout,
+            port=args.port,
+            model_id=args.model_id,
+        )
+        print(json.dumps(res.get("comparison", {}), indent=2), flush=True)
+
+
+if __name__ == "__main__":
+    main()

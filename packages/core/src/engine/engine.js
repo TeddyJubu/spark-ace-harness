@@ -205,21 +205,26 @@ export class SparkACEHarness {
     this.runs.set(conversationId, run)
     const runLimits = { ...RUN_LIMITS, ...limits }
     const usage = { steps: 0, tokens: 0 }
-    let saved = 0, error = null, limitError = null
+    let saved = 0, error = null, limitError = null, wallTimer = null
     const tripLimit = failure => {
       if (limitError) return
       limitError = failure
       controller.abort(failure)
     }
-    const wallTimer = setTimeout(() => tripLimit(runLimitError({ kind: 'time', message: `运行时长达到上限（${Math.round(runLimits.wallMs / 1000)} 秒），本轮已停止` })), runLimits.wallMs)
-    wallTimer.unref?.()
+    const checkLimits = () => {
+      const verdict = runLimitExceeded(usage, runLimits)
+      if (verdict) tripLimit(runLimitError(verdict))
+    }
+    const startWallTimer = () => {
+      if (wallTimer || controller.signal.aborted || !Number.isFinite(runLimits.wallMs)) return
+      wallTimer = setTimeout(() => tripLimit(runLimitError({ kind: 'time', message: `运行时长达到上限（${Math.round(runLimits.wallMs / 1000)} 秒），本轮已停止` })), runLimits.wallMs)
+      wallTimer.unref?.()
+    }
     const emit = event => {
       if (event.type === 'interaction.requested') run.requests.set(event.interaction.id, event.interaction)
       if (event.type === 'message.usage') {
-        usage.steps += 1
         usage.tokens += (event.usage.inputTokens || 0) + (event.usage.outputTokens || 0)
-        const verdict = runLimitExceeded(usage, runLimits)
-        if (verdict) tripLimit(runLimitError(verdict))
+        checkLimits()
       }
       applyEvent(conversation, event)
       queue.push(event)
@@ -249,6 +254,10 @@ export class SparkACEHarness {
         await this.python.prepare({ onProgress: detail => emit({ type: 'run.phase', phase: 'python', detail }) })
       }
       signal.throwIfAborted()
+      // Wall-budget boundary: start the execution timer only after one-time shared Python setup
+      // finishes. Shared preparation has its own lifecycle and is not aborted by a single run's
+      // signal, so the per-run wall cap covers agent execution only (gateway, skill bridge, kernel).
+      startWallTimer()
       emit({ type: 'run.phase', phase: 'model', detail: '连接模型' })
       emit({ type: 'run.model', model: { id: endpoint.modelId, name: endpoint.modelName, contextWindow: endpoint.contextWindow } })
       const gateway = await createEdgeModelGateway({ profile: { baseUrl: endpoint.baseUrl }, key: endpoint.providerKey, sampling: endpoint.sampling, signal,
@@ -274,6 +283,10 @@ export class SparkACEHarness {
           resources,
           waitForInteraction: id => this.#wait(run, id),
           onPhase: phase => emit({ type: 'run.phase', phase }),
+          onModelTurn: () => {
+            usage.steps += 1
+            checkLimits()
+          },
           attachSteering: steer => { run.steer = steer },
         })
         for await (const event of events) emit(event)

@@ -58,6 +58,15 @@ DEFAULT_LOOP_A_DIR = Path("/var/tmp/spark-rl-iteration1/loop_a")
 DEFAULT_BRIDGE_PATH = Path(__file__).resolve().parent / "bench_bridge.mjs"
 
 
+def clean_python_env(env: dict[str, str] | None = None) -> dict[str, str]:
+    """Return an env copy isolated from Modal's root-only /pkg sitecustomize and PYTHONPATH."""
+    out = dict(os.environ if env is None else env)
+    out.pop("PYTHONPATH", None)
+    out.pop("PYTHONHOME", None)
+    out["PYTHONNOUSERSITE"] = "1"
+    return out
+
+
 def verify_python_runtime(
     python_bin: str | Path,
     *,
@@ -78,15 +87,33 @@ def verify_python_runtime(
         "d = Document(); d.add_heading('ok', 1); d.add_paragraph('probe')\n"
         "print(json.dumps({'ok': True, 'checked': len(mods)}))\n"
     )
-    cmd = [str(py), "-c", code]
+    env = clean_python_env()
     if run_as_nobody and os.geteuid() == 0:
-        cmd = ["runuser", "-u", "nobody", "--", *cmd]
+        # `runuser` preserves PYTHONPATH, so strip it explicitly inside the child as well.
+        cmd = [
+            "runuser",
+            "-u",
+            "nobody",
+            "--",
+            "env",
+            "-u",
+            "PYTHONPATH",
+            "-u",
+            "PYTHONHOME",
+            "PYTHONNOUSERSITE=1",
+            str(py),
+            "-c",
+            code,
+        ]
+    else:
+        cmd = [str(py), "-c", code]
 
     proc = subprocess.run(
         cmd,
         capture_output=True,
         text=True,
         timeout=60,
+        env=env,
     )
     if proc.returncode != 0:
         raise RuntimeError(
@@ -111,22 +138,36 @@ def ensure_skill_python_venv(
     py_bin = venv / "bin/python"
 
     needs_install = not py_bin.is_file()
+    rebuild = False
     if not needs_install:
         try:
             verify_python_runtime(py_bin, run_as_nobody=run_as_nobody)
         except Exception as exc:
             print(f"[eval_suite] Existing venv failed health check ({exc}); repairing {venv}", flush=True)
             needs_install = True
+            rebuild = True
 
+    clean_env = clean_python_env()
     if needs_install:
         base_py = python_exe or sys.executable
+        # Rebuild a failed venv from scratch so stale partial installs cannot linger.
+        if rebuild:
+            shutil.rmtree(venv, ignore_errors=True)
         if not py_bin.is_file():
-            subprocess.run([base_py, "-m", "venv", str(venv)], check=True, timeout=120)
-        pip_cmd = [str(venv / "bin/pip"), "install", "-q", "--upgrade"]
+            subprocess.run([base_py, "-m", "venv", str(venv)], check=True, timeout=120, env=clean_env)
+        # `--isolated --ignore-installed` stops pip from treating Modal's root-only /pkg packages
+        # as already satisfied, which left typing_extensions/attrs missing for the `nobody` user.
+        subprocess.run(
+            [str(py_bin), "-m", "pip", "install", "-q", "--isolated", "--no-cache-dir", "--upgrade", "pip"],
+            check=False,
+            timeout=120,
+            env=clean_env,
+        )
+        pip_cmd = [str(py_bin), "-m", "pip", "install", "-q", "--isolated", "--ignore-installed", "--no-cache-dir"]
         if req_in.is_file():
             pip_cmd.extend(["-r", str(req_in)])
         pip_cmd.extend(EXTRA_RUNTIME_PACKAGES)
-        subprocess.run(pip_cmd, check=True, timeout=420)
+        subprocess.run(pip_cmd, check=True, timeout=420, env=clean_env)
 
     # Ensure unprivileged `nobody` can read every .py/.so inside the venv on Linux Modal runs.
     if os.name == "posix":
@@ -181,7 +222,7 @@ def run_single_task(
             except Exception:
                 pass
 
-        env = os.environ.copy()
+        env = clean_python_env()
         env["SPARK_WALL_MS"] = str(wall_ms)
         env["SPARK_MAX_STEPS"] = str(max_steps)
 
@@ -192,6 +233,11 @@ def run_single_task(
                 "nobody",
                 "--",
                 "env",
+                "-u",
+                "PYTHONPATH",
+                "-u",
+                "PYTHONHOME",
+                "PYTHONNOUSERSITE=1",
                 f"HOME={root}",
                 f"SPARK_WALL_MS={wall_ms}",
                 f"SPARK_MAX_STEPS={max_steps}",

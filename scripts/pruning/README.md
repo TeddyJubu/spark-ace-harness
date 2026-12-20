@@ -77,17 +77,31 @@ Two-stage Modal orchestration in `scripts/pruning/modal_prune.py` ensures CUDA c
    - Runs Wanda calibration -> frozen-teacher KL distillation (`kl_distill`, 2 epochs) -> Q4_K_M export + size gate -> non-overlapping val NLL + general probe NLL -> fixed CUDA `llama-server` benchmark (full venv + 240s/35-step limits).
    - Full Modal rate: L4 `$0.80/h` + 8 CPU cores `$0.3776/h` + 32 GiB RAM `$0.256/h` = **`$1.4336/h` (`~$0.0239/min`)**; the script reports itemized `cost_breakdown`.
 
-### Launch Command (GPU Owner only — runs both stages automatically)
+## Attempt 4 Results (ffn4608-l28-kl, `$0.3615`; total spent `$1.937` of `$5.00`)
+
+- Trained 48 opt steps (2 epochs, LoRA r=32) with the zero-overlap split; exported `pruned-Q4_K_M.gguf` `894,139,264` B (SHA-256 `339bf5409768fe94be5d02ff28efce61a4d34d724dd908218ca60cac3b1cf157`).
+- Leakage report passed (train 96 = 48 task + 48 general; val 16 = 4 unseen-task + 12 probes; 0 exact/near duplicates; max similarity 0.7235).
+- Unseen-task NLL: base `1.2295`, pruned pre-recovery `1.3728`, recovered `0.8401` (step 48; below base on all 4 rows — format learning, not proof of superiority).
+- General-probe NLL: base `1.1797`, pruned `1.8007`, best recovered `1.6290` (step 24) — guard `<= 1.3297` was never met (recovery closed only ~27% of the general gap). Python sanity passed at every eval.
+- Benchmark failed before running: `nobody` could not read Modal's root-only `/pkg/sitecustomize.py` (via `PYTHONPATH=/pkg`), and pip as root treated `/pkg` packages as already installed, leaving `typing_extensions`/`attrs` missing in the venv.
+
+Fixes in the next commit (local-only `exp/deep-model-pruning`):
+- `eval_suite.py`: `clean_python_env()` strips `PYTHONPATH`/`PYTHONHOME` for all eval children; `verify_python_runtime` uses `runuser -u nobody -- env -u PYTHONPATH -u PYTHONHOME`; failed venvs are rebuilt and pip runs with `--isolated --ignore-installed --no-cache-dir` via the venv's own python.
+- `distill_data.py`: general distillation corpus expanded from 48 to **112** diverse EN/ZH/Python/JSON/SQL/Shell/Office rows (still zero-overlap with the 12 held-out probes; max similarity 0.575 for new rows).
+- `recover_and_export.py`: LoRA `r=64, alpha=128`, 3 epochs, 6 evals/epoch; always saves the best-combined checkpoint (`adapter_best_combined`) so a guard miss still merges the best step, not the final step; `combined_nll` is now row-weighted across all 16 validation rows (4 task + 12 probes) instead of 50/50 group averaging.
+- `modal_prune.py`: added `run_benchmark_only` / `--benchmark-only` for re-running the fixed benchmark on an existing run without retraining.
+
+### Launch Commands (GPU Owner only)
 
 ```sh
-# Attempt 4: ffn4608-l28 frozen-teacher KL distillation recovery
+# Attempt 5a: improved ffn4608-l28 KL distillation (training + export only, ~25 min L4)
 modal run scripts/pruning/modal_prune.py \
-  --target-intermediate-size 4608 \
-  --drop-swa-layers 0 \
-  --method wanda \
-  --recovery-mode kl_distill \
-  --epochs 2.0 \
-  --run-name ffn4608-l28-kl
+  --target-intermediate-size 4608 --drop-swa-layers 0 --method wanda \
+  --recovery-mode kl_distill --epochs 3.0 --lora-r 64 --lora-alpha 128 \
+  --skip-harness-eval --run-name ffn4608-l28-kl2
+
+# Benchmark-only against an existing run (base vs pruned, fixed 8-task eval; no retraining)
+modal run scripts/pruning/modal_prune.py --benchmark-only --run-name ffn4608-l28-kl2 --eval-limit 8
 ```
 
-- **Attempt 4 cost estimate:** cached CPU verify (`< $0.01`) + ~20–30 min L4 run (`~$0.48–$0.72`) = **~$0.55–$0.85 total**, well inside the `$3.425` remaining of the `$5.00` cap.
+- **Attempt 5 cost estimate:** training/export ~25 min L4 = **~$0.60**; benchmark-only (base + pruned, 8 tasks, 240s cap) ~25–35 min = **~$0.60–$0.85**. Total `~$1.2–$1.5`, within the `$3.063` remaining of the `$5.00` cap (after Attempt 4).

@@ -234,6 +234,281 @@ def build_held_out_general_probes() -> list[dict[str, Any]]:
     ]
 
 
+def build_extended_general_topics() -> list[tuple[str, str, str, str]]:
+    """64 additional diverse EN/ZH/Python/JSON/SQL/Shell/Office/Reasoning rows for KL distillation.
+
+    No row repeats a held-out probe answer; the leakage guard asserts max similarity <= 0.75.
+    """
+    sys_en = "You are a helpful, accurate engineering and office productivity assistant."
+    sys_zh = "你是一名专业、严谨的中文技术与办公助手。"
+    rows: list[tuple[str, str, str, str]] = [
+        # Python (12)
+        ("distill2-py-01", sys_en, "Write a Python function `is_palindrome(text)` that ignores spaces, punctuation, and case.", r"""```python
+import re
+
+def is_palindrome(text: str) -> bool:
+    cleaned = re.sub(r"[^a-z0-9]", "", text.lower())
+    return cleaned == cleaned[::-1]
+```"""),
+        ("distill2-py-02", sys_en, "Show how to read a CSV file with `csv.DictReader` and print the 3 rows with the largest `amount`.", r"""```python
+import csv
+
+with open("data.csv", encoding="utf-8", newline="") as f:
+    rows = list(csv.DictReader(f))
+top = sorted(rows, key=lambda r: float(r["amount"]), reverse=True)[:3]
+for r in top:
+    print(r)
+```"""),
+        ("distill2-py-03", sys_en, "Write a Python snippet that retries a function up to 3 times with exponential backoff using `time.sleep`.", r"""```python
+import time
+
+def retry(fn, attempts: int = 3):
+    for i in range(attempts):
+        try:
+            return fn()
+        except Exception:
+            if i == attempts - 1:
+                raise
+            time.sleep(2 ** i)
+```"""),
+        ("distill2-py-04", sys_en, "How do you find the most common element in a list using `collections.Counter`?", r"""```python
+from collections import Counter
+
+items = ["a", "b", "a", "c", "a"]
+most_common = Counter(items).most_common(1)[0][0]
+```"""),
+        ("distill2-py-05", sys_en, "Write a Python function that converts a nested list of integers into a flat list.", r"""```python
+def flatten(values):
+    out = []
+    for v in values:
+        if isinstance(v, list):
+            out.extend(flatten(v))
+        else:
+            out.append(v)
+    return out
+```"""),
+        ("distill2-py-06", sys_en, "Show how to use `pathlib.Path.glob` to list all `.json` files recursively and parse them.", r"""```python
+import json
+from pathlib import Path
+
+for p in Path(".").rglob("*.json"):
+    data = json.loads(p.read_text(encoding="utf-8"))
+    print(p, type(data).__name__)
+```"""),
+        ("distill2-py-07", sys_en, "Write a Python function `safe_divide(a, b)` that returns None on zero division and rounds to 4 decimals.", r"""```python
+def safe_divide(a: float, b: float):
+    if b == 0:
+        return None
+    return round(a / b, 4)
+```"""),
+        ("distill2-py-08", sys_en, "How do you merge two dictionaries where the second overrides the first in Python 3.9+?", r"""Use the union operator: `merged = first | second`. On older versions, `merged = {**first, **second}` does the same thing."""),
+        ("distill2-py-09", sys_en, "Write a Python script to write a list of dicts to a UTF-8 CSV file with headers.", r"""```python
+import csv
+
+rows = [{"name": "Ada", "score": 9}, {"name": "Lin", "score": 7}]
+with open("out.csv", "w", encoding="utf-8", newline="") as f:
+    writer = csv.DictWriter(f, fieldnames=["name", "score"])
+    writer.writeheader()
+    writer.writerows(rows)
+```"""),
+        ("distill2-py-10", sys_en, "Show how to compute the difference in days between two ISO date strings using `datetime.date`.", r"""```python
+from datetime import date
+
+start = date.fromisoformat("2026-01-15")
+end = date.fromisoformat("2026-02-01")
+delta_days = (end - start).days
+```"""),
+        ("distill2-py-11", sys_en, "Write a Python function that batches a list into chunks of size n using slicing.", r"""```python
+def chunks(items: list, n: int):
+    for i in range(0, len(items), n):
+        yield items[i : i + n]
+```"""),
+        ("distill2-py-12", sys_en, "How do you remove duplicates from a list while preserving order in Python?", r"""```python
+unique = list(dict.fromkeys(items))
+```"""),
+        # JSON / YAML / HTTP (10)
+        ("distill2-json-01", sys_en, "Return a JSON object with keys `service`, `port`, `tls` for an internal API on port 8443 with TLS enabled.", r"""{"service": "internal-api", "port": 8443, "tls": true}"""),
+        ("distill2-json-02", sys_en, "Write a YAML snippet for a CI job named `test` that runs `pytest -q` on Python 3.12.", r"""```yaml
+test:
+  image: python:3.12
+  script:
+    - pip install -r requirements.txt
+    - pytest -q
+```"""),
+        ("distill2-json-03", sys_en, "Produce a JSON array of three objects each with `id` and `status` for jobs 101-103 all `queued`.", r"""[{"id": 101, "status": "queued"}, {"id": 102, "status": "queued"}, {"id": 103, "status": "queued"}]"""),
+        ("distill2-json-04", sys_en, "Show a minimal JSON body for a Slack-style webhook with text `Deploy complete`.", r"""{"text": "Deploy complete"}"""),
+        ("distill2-json-05", sys_en, "Convert this CSV row to JSON: `sku=AB-12, qty=4, price=12.50`.", r"""```json
+{"sku": "AB-12", "qty": 4, "price": 12.5}
+```"""),
+        ("distill2-json-06", sys_en, "Write a JSON object mapping HTTP status codes 200, 404, 500 to short labels.", r"""{"200": "OK", "404": "Not Found", "500": "Internal Server Error"}"""),
+        ("distill2-json-07", sys_en, "Create a JSON Schema snippet requiring an array field `tags` of strings with uniqueItems true.", r"""```json
+{
+  "type": "object",
+  "required": ["tags"],
+  "properties": {
+    "tags": {"type": "array", "items": {"type": "string"}, "uniqueItems": true}
+  }
+}
+```"""),
+        ("distill2-json-08", sys_en, "Show how to pretty-print JSON with 2-space indent and sorted keys in Python.", r"""```python
+import json
+
+print(json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=False))
+```"""),
+        ("distill2-json-09", sys_en, "Write a curl command that POSTs a JSON file `payload.json` to `http://localhost:8080/run` with a JSON content type.", r"""```sh
+curl -X POST http://localhost:8080/run \
+  -H 'Content-Type: application/json' \
+  --data-binary @payload.json
+```"""),
+        ("distill2-json-10", sys_en, "Return JSON for a retry policy with max_attempts 3, backoff seconds 2, and jitter true.", r"""{"max_attempts": 3, "backoff_seconds": 2, "jitter": true}"""),
+        # Chinese (10)
+        ("distill2-zh-01", sys_zh, "请用两句话解释 Python 虚拟环境（venv）的作用。", "虚拟环境为项目提供独立的 Python 解释器和依赖目录，避免不同项目之间的库版本冲突。它不会修改系统全局环境，便于复现和清理。"),
+        ("distill2-zh-02", sys_zh, "写一段简短中文通知：明天上午 10 点在三楼会议室进行季度安全培训。", "各位同事：明天上午 10:00 将在三楼会议室举行季度安全培训，请提前安排好工作并准时参加。"),
+        ("distill2-zh-03", sys_zh, "请列出三条保护本地办公文件不被误删的操作建议。", "1. 处理文件前先创建只读备份，并在脚本中禁止删除或覆盖源目录。\n2. 输出统一写入独立的 output 目录，避免与原始文件混放。\n3. 批量操作前先打印待处理文件清单，确认无误后再执行。"),
+        ("distill2-zh-04", sys_zh, "将「2026 年第一季度收入 128 万元，同比增长 12%」改写为正式汇报语句。", "2026 年第一季度实现收入 128 万元，较上年同期增长 12%。"),
+        ("distill2-zh-05", sys_zh, "请用 Python 写一段代码统计字符串中每个汉字出现的次数（按字符计数）。", "```python\nfrom collections import Counter\ntext = \"季度报告与数据分析\"\ncounts = Counter(ch for ch in text if \"\\u4e00\" <= ch <= \"\\u9fff\")\nprint(counts)\n```"),
+        ("distill2-zh-06", sys_zh, "请解释 SQL 中 `LEFT JOIN` 与 `INNER JOIN` 的区别，用一句话概括。", "`INNER JOIN` 只返回两表都匹配上的行，而 `LEFT JOIN` 会保留左表全部行，右表没有匹配时以 NULL 补齐。"),
+        ("distill2-zh-07", sys_zh, "请给出三条撰写清晰会议纪要的要点。", "1. 明确会议时间、参会人和议题，便于追溯。\n2. 结论与待办事项分开记录，每条待办写清负责人和截止日期。\n3. 会后当天发出并在下次会议前确认待办完成情况。"),
+        ("distill2-zh-08", sys_zh, "请把以下要点整理成 Markdown 无序列表：备份、权限检查、日志归档。", "- 备份：定期保存并校验重要数据副本。\n- 权限检查：确认敏感目录仅对授权人员可读。\n- 日志归档：按日期保留运行日志以便排查问题。"),
+        ("distill2-zh-09", sys_zh, "请用中文写一条 Git 提交信息，说明修复了导出 Excel 时的空值错误。", "fix(export): 修复导出 Excel 时遇到空单元格导致的异常"),
+        ("distill2-zh-10", sys_zh, "请说明在 Word 文档中设置标题样式的好处（两点）。", "1. 可以自动生成并更新目录，保持章节层级一致。\n2. 便于统一调整全文字体、字号与导航结构，提高排版效率。"),
+        # SQL / Shell / Git (8)
+        ("distill2-ops-01", sys_en, "Write an SQLite query to count rows in table `events` grouped by `day` ordered by day ascending.", r"""```sql
+SELECT day, COUNT(*) AS event_count
+FROM events
+GROUP BY day
+ORDER BY day ASC;
+```"""),
+        ("distill2-ops-02", sys_en, "Give a bash one-liner to print the last 20 lines of `app.log` and follow new output.", r"""```sh
+tail -n 20 -f app.log
+```"""),
+        ("distill2-ops-03", sys_en, "Show a git command to create a new branch `fix/export` from current HEAD and switch to it.", r"""```sh
+git checkout -b fix/export
+```"""),
+        ("distill2-ops-04", sys_en, "Write a shell loop that renames every `.txt` file in `notes/` to `.md`.", r"""```sh
+for f in notes/*.txt; do
+  mv "$f" "${f%.txt}.md"
+done
+```"""),
+        ("distill2-ops-05", sys_en, "Give a SQL query to select the top 5 customers by total order amount from `orders(customer, amount)`.", r"""```sql
+SELECT customer, SUM(amount) AS total_amount
+FROM orders
+GROUP BY customer
+ORDER BY total_amount DESC
+LIMIT 5;
+```"""),
+        ("distill2-ops-06", sys_en, "Show how to undo the most recent commit while keeping its changes staged in Git.", r"""```sh
+git reset --soft HEAD~1
+```"""),
+        ("distill2-ops-07", sys_en, "Write a bash command to count unique lines in `hosts.txt`.", r"""```sh
+sort -u hosts.txt | wc -l
+```"""),
+        ("distill2-ops-08", sys_en, "Show a SQL query using `COALESCE` to replace NULL `discount` values with 0 in `products`.", r"""```sql
+SELECT name, COALESCE(discount, 0) AS discount
+FROM products;
+```"""),
+        # Office documents (8)
+        ("distill2-office-01", sys_en, "Write a Python snippet with openpyxl to set column A width to 20 and make cell A1 bold.", r"""```python
+from openpyxl import load_workbook
+
+wb = load_workbook("book.xlsx")
+ws = wb.active
+ws.column_dimensions["A"].width = 20
+ws["A1"].font = ws["A1"].font.copy(bold=True)
+wb.save("book.xlsx")
+```"""),
+        ("distill2-office-02", sys_en, "Show how to create a two-slide PowerPoint with python-pptx where each slide has a title.", r"""```python
+from pptx import Presentation
+
+prs = Presentation()
+for title in ("Overview", "Results"):
+    slide = prs.slides.add_slide(prs.slide_layouts[5])
+    slide.shapes.title.text = title
+prs.save("deck.pptx")
+```"""),
+        ("distill2-office-03", sys_en, "Write an Excel formula that sums B2:B10 only when C2:C10 equals \"PAID\".", r"""```excel
+=SUMIF(C2:C10, "PAID", B2:B10)
+```"""),
+        ("distill2-office-04", sys_en, "Show how to extract text from a PDF page with pypdf.", r"""```python
+from pypdf import PdfReader
+
+reader = PdfReader("document.pdf")
+text = reader.pages[0].extract_text()
+```"""),
+        ("distill2-office-05", sys_en, "Write a python-docx snippet that adds a heading and a bulleted paragraph.", r"""```python
+from docx import Document
+
+doc = Document()
+doc.add_heading("Status", level=1)
+doc.add_paragraph("All checks passed", style="List Bullet")
+doc.save("status.docx")
+```"""),
+        ("distill2-office-06", sys_en, "Give an Excel formula to count non-empty cells in range D2:D50.", r"""```excel
+=COUNTA(D2:D50)
+```"""),
+        ("distill2-office-07", sys_en, "Show how to read the active sheet name and max_row of an xlsx file with openpyxl.", r"""```python
+from openpyxl import load_workbook
+
+ws = load_workbook("report.xlsx", read_only=True).active
+print(ws.title, ws.max_row)
+```"""),
+        ("distill2-office-08", sys_en, "Write a Python snippet using reportlab to create a one-page PDF with the text 'Summary'.", r"""```python
+from reportlab.pdfgen import canvas
+
+c = canvas.Canvas("summary.pdf")
+c.drawString(72, 720, "Summary")
+c.save()
+```"""),
+        # Algorithms / math / data (8)
+        ("distill2-cs-01", sys_en, "Explain binary search in two sentences and give its time complexity.", "Binary search repeatedly halves a sorted array by comparing the target with the middle element until it is found or the range is empty. It runs in O(log n) time and O(1) extra space iteratively."),
+        ("distill2-cs-02", sys_en, "Write a Python function to compute the factorial of n iteratively.", r"""```python
+def factorial(n: int) -> int:
+    result = 1
+    for k in range(2, n + 1):
+        result *= k
+    return result
+```"""),
+        ("distill2-cs-03", sys_en, "What is the median of [3, 1, 7, 5, 9] and how do you compute it in Python with statistics?", "The sorted list is [1, 3, 5, 7, 9], so the median is 5. In Python: `import statistics; statistics.median([3, 1, 7, 5, 9])`."),
+        ("distill2-cs-04", sys_en, "Explain the difference between a list and a tuple in Python in two sentences.", "A list is mutable, so its elements can be changed, added, or removed after creation. A tuple is immutable and hashable when its elements are hashable, which makes it suitable for fixed records and dictionary keys."),
+        ("distill2-cs-05", sys_en, "Write a Python function to check whether two strings are anagrams.", r"""```python
+from collections import Counter
+
+def are_anagrams(a: str, b: str) -> bool:
+    return Counter(a.replace(" ", "").lower()) == Counter(b.replace(" ", "").lower())
+```"""),
+        ("distill2-cs-06", sys_en, "Give a SQL expression to compute the average of column `score` rounded to 2 decimals.", r"""```sql
+ROUND(AVG(score), 2)
+```"""),
+        ("distill2-cs-07", sys_en, "Explain why hash maps give average O(1) lookup in two sentences.", "A hash function maps each key directly to a bucket index, so lookup computes the index instead of scanning all entries. With a low collision rate and resizing to keep load factor bounded, the expected number of probes per operation stays constant."),
+        ("distill2-cs-08", sys_en, "Write a Python function that returns the second largest unique number in a list.", r"""```python
+def second_largest(nums: list[int]):
+    unique = sorted(set(nums), reverse=True)
+    return unique[1] if len(unique) >= 2 else None
+```"""),
+        # Writing / markdown / misc (8)
+        ("distill2-write-01", sys_en, "Write a short Markdown README section titled 'Installation' with pip install and run commands.", r"""```markdown
+## Installation
+
+```sh
+pip install -r requirements.txt
+python -m app --help
+```
+```"""),
+        ("distill2-write-02", sys_en, "Draft a one-sentence status update saying the data migration finished and tests pass.", "The data migration is complete and all tests are passing."),
+        ("distill2-write-03", sys_en, "List three best practices for naming files in a shared team folder.", "1. Use lowercase words separated by hyphens or underscores, without spaces.\n2. Include an ISO date prefix such as 2026-03-01 when versioning matters.\n3. Keep names descriptive but short, and avoid ambiguous suffixes like final_v2."),
+        ("distill2-write-04", sys_en, "Write a Markdown table with columns Tool and Purpose for Git, Docker, and pytest.", r"""| Tool | Purpose |
+| --- | --- |
+| Git | Version control and history |
+| Docker | Reproducible container environments |
+| pytest | Automated Python test runner |"""),
+        ("distill2-write-05", sys_en, "Rewrite this sentence more concisely: 'In order to be able to ensure that all of the files are verified, we run a script.'", "We run a script to verify all files."),
+        ("distill2-write-06", sys_en, "Give three bullet points on how to write a reproducible bug report.", "- State the exact steps or command that trigger the issue.\n- Include expected versus actual output and the full error message.\n- Record environment details such as OS, version, and input sample."),
+        ("distill2-write-07", sys_en, "Write a short commit message for adding input validation to a CSV import function.", "feat(import): validate required columns before loading CSV rows"),
+        ("distill2-write-08", sys_en, "Explain in one sentence what a checksum is and why it is useful.", "A checksum is a short digest computed from data that lets you detect accidental changes or corruption by recomputing and comparing it."),
+    ]
+    return rows
+
+
 def build_general_distillation_corpus() -> list[dict[str, Any]]:
     """48 diverse EN/ZH/Python/JSON/SQL/Markdown/Shell prompts for frozen-teacher KL distillation.
 
@@ -296,6 +571,7 @@ def build_general_distillation_corpus() -> list[dict[str, Any]]:
         ("distill-ops-11", sys_en, "Give a short checklist for verifying a PowerPoint deliverable generated by `python-pptx`.", "1. Confirm slide count matches the specification.\n2. Confirm blank layout (`slide_layouts[6]`) when no template placeholders are requested.\n3. Read back every slide's shape text and verify exact string formatting."),
         ("distill-ops-12", sys_en, "Why does chunking cross-entropy or KL divergence along the sequence axis save GPU VRAM on large vocabularies?", "With a 131,072-token vocabulary, materializing FP32 softmax probabilities over 4,096 tokens at once allocates over 2 GiB per tensor; processing 256-token chunks reduces peak softmax memory by 16x with identical gradients."),
     ]
+    topics.extend(build_extended_general_topics())
     return [
         {
             "id": tid,

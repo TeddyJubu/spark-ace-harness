@@ -29,8 +29,10 @@ from scripts.pruning.distill_data import (
     check_python_sanity_output,
     check_train_val_leakage,
 )
+from scripts.pruning import eval_suite as es
 from scripts.pruning.eval_suite import (
     REQUIRED_RUNTIME_IMPORTS,
+    clean_python_env,
     verify_python_runtime,
 )
 from scripts.pruning.prune_spark import (
@@ -794,7 +796,7 @@ def test_train_val_zero_overlap_leakage_guard():
         assert set(TRAIN_FAMILIES).isdisjoint(set(HELD_OUT_FAMILIES))
         assert len(new_split["val_task_rows"]) == 4
         assert len(new_split["general_val_probes"]) == 12
-        assert len(new_split["general_distill_rows"]) == 48
+        assert len(new_split["general_distill_rows"]) == 112
     else:
         # Always verify built-in general distillation corpus vs held-out general probes has zero leakage
         gen_rep = check_train_val_leakage(
@@ -804,6 +806,19 @@ def test_train_val_zero_overlap_leakage_guard():
         )
         assert gen_rep["passed"] is True
         assert gen_rep["exact_duplicate_count"] == 0
+
+    # Expanded corpus must be large, unique, and leak-free even without the pilot files on disk
+    corpus = build_general_distillation_corpus()
+    assert len(corpus) == 112
+    assert len({r["id"] for r in corpus}) == 112
+    probe_rep = check_train_val_leakage(corpus, build_held_out_general_probes(), strict=True)
+    assert probe_rep["passed"] is True
+    assert probe_rep["max_similarity"] < 0.75
+    for row in corpus:
+        for msg in row["messages"]:
+            content = msg.get("content") or ""
+            assert "from json import json" not in content
+            assert "load_dict(" not in content
 
 
 def test_teacher_distillation_kl_loss_step_and_python_sanity():
@@ -885,6 +900,31 @@ def test_python_runtime_health_gate_and_docx_coverage():
     assert "ensure_skill_python_venv" in modal_src
     assert "run_as_nobody=True" in modal_src
     assert "/pilot/pruning/eval_suite.py" in modal_src
+    assert "def run_benchmark_only" in modal_src
+    assert "benchmark_only: bool = False" in modal_src
+
+    # Regression for Attempt 4 nobody venv failure: PYTHONPATH is stripped and pip ignores /pkg packages.
+    clean = clean_python_env({"PYTHONPATH": "/pkg", "PYTHONHOME": "/x", "PATH": "/usr/bin", "PYTHONNOUSERSITE": "0"})
+    assert "PYTHONPATH" not in clean and "PYTHONHOME" not in clean
+    assert clean["PYTHONNOUSERSITE"] == "1" and clean["PATH"] == "/usr/bin"
+    es_src = (Path(__file__).resolve().parent / "eval_suite.py").read_text(encoding="utf-8")
+    assert "--isolated" in es_src and "--ignore-installed" in es_src
+    assert "-u" in es_src and "PYTHONPATH" in es_src
+    # pip repair must use the venv's own python and pass --isolated --ignore-installed
+    import subprocess as _subprocess
+
+    calls = []
+    monkeypatch = pytest.MonkeyPatch()
+    try:
+        monkeypatch.setattr(es, "verify_python_runtime", lambda *a, **kw: {"ok": True})
+        monkeypatch.setattr(_subprocess, "run", lambda cmd, **kw: calls.append(cmd))
+        es.ensure_skill_python_venv("/tmp/venv-fake", "/tmp/repo-fake", run_as_nobody=False)
+        pip_calls = [c for c in calls if "pip" in c]
+        assert pip_calls, f"expected pip install call, got {calls}"
+        assert "--isolated" in pip_calls[-1] and "--ignore-installed" in pip_calls[-1]
+        assert pip_calls[-1][0].endswith("/bin/python")
+    finally:
+        monkeypatch.undo()
 
 
 def test_modal_cpu_ram_gpu_cost_accounting(monkeypatch):

@@ -407,6 +407,11 @@ def _ensure_harness_env(work: Path) -> dict[str, str]:
             _sh(f"chmod -R go-rwx {priv}", check=False)
 
     env = os.environ.copy()
+    # Modal's root-only /pkg is injected through PYTHONPATH; the unprivileged `nobody` eval
+    # user cannot read it (sitecustomize PermissionError), so strip it for all eval children.
+    env.pop("PYTHONPATH", None)
+    env.pop("PYTHONHOME", None)
+    env["PYTHONNOUSERSITE"] = "1"
     env.update(
         {
             "SPARK_ENTRY": str(repo / "packages/core/src/engine/engine.js"),
@@ -433,13 +438,14 @@ def run_deep_pruning(
     drop_swa_layers: int = 0,
     method: str = "wanda",
     recovery_mode: str = "kl_distill",
-    epochs: float = 2.0,
+    epochs: float = 3.0,
     lr: float = 8e-5,
-    lora_r: int = 32,
-    lora_alpha: int = 64,
+    lora_r: int = 64,
+    lora_alpha: int = 128,
     lora_dropout: float = 0.05,
     temperature: float = 2.0,
     alpha_kl_task: float = 0.85,
+    max_general_nll_regression: float = 0.15,
     use_qlora: bool = False,
     eval_limit: int = 8,
     skip_harness_eval: bool = False,
@@ -507,6 +513,7 @@ def run_deep_pruning(
                 lora_dropout=lora_dropout,
                 temperature=temperature,
                 alpha_kl_task=alpha_kl_task,
+                max_general_nll_regression=max_general_nll_regression,
             )
         elif recovery_mode == "sft":
             report["recovery"] = recover_lora(
@@ -620,25 +627,93 @@ def run_deep_pruning(
         raise
 
 
+BENCH_TIMEOUT_SECONDS = 3600
+
+
+@app.function(
+    image=image,
+    gpu="L4",
+    cpu=L4_CPU_COUNT,
+    memory=L4_MEMORY_MIB,
+    timeout=BENCH_TIMEOUT_SECONDS,
+    volumes={"/vol": vol},
+)
+def run_benchmark_only(run_name: str = "ffn4608-l28-kl", eval_limit: int = 8) -> dict:
+    """Benchmark an already-trained run (base vs pruned GGUF) with the fixed eval suite; no retraining."""
+    vol.reload()
+    sys.path.insert(0, "/pilot/pruning")
+    from recover_and_export import benchmark_gguf_models
+
+    t_start = time.monotonic()
+    work = Path("/vol/work")
+    run_dir = Path("/vol/pruning") / run_name
+    pruned_gguf = run_dir / "pruned-Q4_K_M.gguf"
+    base_gguf = work / "base-Q4_K_M.gguf"
+    if not pruned_gguf.is_file():
+        raise FileNotFoundError(f"Missing pruned GGUF: {pruned_gguf}")
+    if not base_gguf.is_file():
+        raise FileNotFoundError(f"Missing cached base GGUF: {base_gguf}")
+    _base_hf, _llama_dir, _quant_bin, server_bin = _resolve_prebuilt_assets(work)
+    eval_env = _ensure_harness_env(work)
+    eval_script = Path("/pilot/pruning/eval_suite.py")
+
+    report_path = run_dir / "PRUNING_REPORT.json"
+    report = json.loads(report_path.read_text(encoding="utf-8")) if report_path.is_file() else {"run_name": run_name}
+    report["gguf_benchmark"] = benchmark_gguf_models(
+        llama_server_bin=server_bin,
+        base_gguf=base_gguf,
+        pruned_gguf=pruned_gguf,
+        out_dir=run_dir / "bench",
+        eval_script=eval_script,
+        eval_env=eval_env,
+        eval_limit=eval_limit,
+        eval_reps=1,
+        eval_timeout=270,
+    )
+    elapsed = round(time.monotonic() - t_start, 2)
+    cost = estimate_modal_cost_usd(elapsed, gpu="L4", cpu=L4_CPU_COUNT, memory_mib=L4_MEMORY_MIB)
+    report["benchmark_only"] = {
+        "elapsed_seconds": elapsed,
+        "eval_limit": eval_limit,
+        "cost_breakdown": cost,
+        "estimated_usd": cost["total_usd"],
+    }
+    report_path.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    vol.commit()
+    bench = report["gguf_benchmark"]
+    print(
+        f"BENCH_DONE run={run_name} eval_limit={eval_limit} elapsed={elapsed}s "
+        f"est_total_usd=${cost['total_usd']} comparison={json.dumps(bench.get('comparison', {}))}",
+        flush=True,
+    )
+    return bench
+
+
 @app.local_entrypoint()
 def main(
     target_intermediate_size: int = 4608,
     drop_swa_layers: int = 0,
     method: str = "wanda",
     recovery_mode: str = "kl_distill",
-    epochs: float = 2.0,
+    epochs: float = 3.0,
     lr: float = 8e-5,
-    lora_r: int = 32,
-    lora_alpha: int = 64,
+    lora_r: int = 64,
+    lora_alpha: int = 128,
     lora_dropout: float = 0.05,
     temperature: float = 2.0,
     alpha_kl_task: float = 0.85,
+    max_general_nll_regression: float = 0.15,
     use_qlora: bool = False,
     eval_limit: int = 8,
     skip_harness_eval: bool = False,
     force_rebuild: bool = False,
     run_name: str = "ffn4608-l28-kl",
+    benchmark_only: bool = False,
 ):
+    if benchmark_only:
+        bench = run_benchmark_only.remote(run_name=run_name, eval_limit=eval_limit)
+        print("BENCH_STAGE:", json.dumps(bench, indent=2), flush=True)
+        return
     build_res = build_cuda_llama_server.remote(force_rebuild=force_rebuild)
     print("BUILD_STAGE:", json.dumps(build_res, indent=2), flush=True)
     res = run_deep_pruning.remote(
@@ -653,6 +728,7 @@ def main(
         lora_dropout=lora_dropout,
         temperature=temperature,
         alpha_kl_task=alpha_kl_task,
+        max_general_nll_regression=max_general_nll_regression,
         use_qlora=use_qlora,
         eval_limit=eval_limit,
         skip_harness_eval=skip_harness_eval,

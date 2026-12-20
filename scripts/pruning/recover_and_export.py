@@ -428,10 +428,10 @@ def recover_kl_distill(
     adapter_dir: str | Path,
     merged_dir: str | Path,
     *,
-    epochs: float = 2.0,
+    epochs: float = 3.0,
     lr: float = 8e-5,
-    lora_r: int = 32,
-    lora_alpha: int = 64,
+    lora_r: int = 64,
+    lora_alpha: int = 128,
     lora_dropout: float = 0.05,
     weight_decay: float = 0.05,
     grad_accum: int = 4,
@@ -541,7 +541,15 @@ def recover_kl_distill(
 
     history: list[dict[str, Any]] = []
     max_allowed_general_nll = base_val_probes["mean_nll"] + max_general_nll_regression
+    adapter_best_any = adapter_path.parent / "adapter_best_combined"
     best_state: dict[str, Any] = {
+        "combined_nll": float("inf"),
+        "step": 0,
+        "unseen_task_nll": float("inf"),
+        "general_probe_nll": float("inf"),
+        "saved": False,
+    }
+    best_any_state: dict[str, Any] = {
         "combined_nll": float("inf"),
         "step": 0,
         "unseen_task_nll": float("inf"),
@@ -553,7 +561,11 @@ def recover_kl_distill(
         task_res = compute_assistant_nll(student, val_task_enc)
         probe_res = compute_assistant_nll(student, val_probe_enc)
         sanity = run_python_json_sanity_probe(student, tok)
-        combined = round(0.5 * task_res["mean_nll"] + 0.5 * probe_res["mean_nll"], 6)
+        n_task = max(1, len(val_task_enc))
+        n_probe = max(1, len(val_probe_enc))
+        combined = round(
+            (n_task * task_res["mean_nll"] + n_probe * probe_res["mean_nll"]) / (n_task + n_probe), 6
+        )
         general_ok = probe_res["mean_nll"] <= max_allowed_general_nll
         accepted = bool(sanity["passed"] and general_ok)
         entry = {
@@ -573,6 +585,17 @@ def recover_kl_distill(
             f"general_nll={probe_res['mean_nll']:.4f} (guard<={max_allowed_general_nll:.4f}) "
             f"combined={combined:.4f} py_sanity={sanity['passed']}({sanity['reason']})"
         )
+        if step_num > 0 and sanity["passed"] and combined < best_any_state["combined_nll"]:
+            best_any_state.update(
+                combined_nll=combined,
+                step=step_num,
+                unseen_task_nll=task_res["mean_nll"],
+                general_probe_nll=probe_res["mean_nll"],
+                saved=True,
+            )
+            student.save_pretrained(adapter_best_any)
+            tok.save_pretrained(adapter_best_any)
+            log(f"Saved new best-combined KL-distill adapter at step={step_num} (combined_nll={combined:.4f})")
         if step_num > 0 and accepted and combined < best_state["combined_nll"]:
             best_state.update(
                 combined_nll=combined,
@@ -583,13 +606,13 @@ def recover_kl_distill(
             )
             student.save_pretrained(adapter_path)
             tok.save_pretrained(adapter_path)
-            log(f"Saved new best KL-distill adapter at step={step_num} (combined_nll={combined:.4f})")
+            log(f"Saved new accepted KL-distill adapter at step={step_num} (combined_nll={combined:.4f})")
         return entry
 
     # Step 0 pre-recovery baseline
     step0 = eval_checkpoint(0, "pre_recovery")
 
-    eval_interval = max(4, total_opt_steps // 4)
+    eval_interval = max(4, total_opt_steps // 6)
     torch.manual_seed(seed)
     t0 = time.monotonic()
     opt_step = 0
@@ -650,7 +673,19 @@ def recover_kl_distill(
             break
 
     train_sec = round(time.monotonic() - t0, 2)
-    if not best_state["saved"]:
+    if best_state["saved"]:
+        merge_adapter_dir = adapter_path
+        merged_from = f"accepted_best_step_{best_state['step']}"
+    elif best_any_state["saved"]:
+        merge_adapter_dir = adapter_best_any
+        merged_from = f"best_combined_step_{best_any_state['step']}_guard_not_met"
+        log(
+            "WARNING: No KL checkpoint beat strict sanity+general guard; "
+            f"merging best-combined adapter from step={best_any_state['step']} for inspection"
+        )
+    else:
+        merge_adapter_dir = adapter_path
+        merged_from = "final_step_guard_not_met"
         log("WARNING: No KL checkpoint beat strict sanity+general guard; saving final adapter for inspection")
         student.save_pretrained(adapter_path)
         tok.save_pretrained(adapter_path)
@@ -660,14 +695,14 @@ def recover_kl_distill(
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
 
-    log("Merging best KL-distill LoRA adapter into pruned BF16 checkpoint on CPU")
+    log(f"Merging KL-distill LoRA adapter ({merged_from}) into pruned BF16 checkpoint on CPU")
     base_pruned = AutoModelForCausalLM.from_pretrained(
         pruned_path,
         torch_dtype=torch.bfloat16,
         device_map="cpu",
         trust_remote_code=True,
     )
-    peft_model = PeftModel.from_pretrained(base_pruned, str(adapter_path))
+    peft_model = PeftModel.from_pretrained(base_pruned, str(merge_adapter_dir))
     merged_model = peft_model.merge_and_unload()
     merged_model.save_pretrained(merged_path, safe_serialization=True)
     tok.save_pretrained(merged_path)
@@ -706,6 +741,8 @@ def recover_kl_distill(
         },
         "pre_recovery_baseline": step0,
         "best_checkpoint": best_state,
+        "best_combined_checkpoint": best_any_state,
+        "merged_from": merged_from,
         "eval_history": history,
         "merged_smoke_check": smoke,
     }
@@ -1005,10 +1042,14 @@ def evaluate_non_overlapping_val_nll(
         gc.collect()
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
+        n_task = max(1, len(val_task_enc))
+        n_probe = max(1, len(val_probe_enc))
         return {
             "unseen_tasks": unseen,
             "general_probes": general,
-            "combined_nll": round(0.5 * unseen["mean_nll"] + 0.5 * general["mean_nll"], 6),
+            "combined_nll": round(
+                (n_task * unseen["mean_nll"] + n_probe * general["mean_nll"]) / (n_task + n_probe), 6
+            ),
             "python_sanity": sanity,
         }
 
@@ -1234,6 +1275,9 @@ def benchmark_gguf_models(
                 if eval_script is not None and Path(eval_script).is_file():
                     eval_out = out / f"{tag}.val.jsonl"
                     env = (eval_env or os.environ).copy()
+                    env.pop("PYTHONPATH", None)
+                    env.pop("PYTHONHOME", None)
+                    env["PYTHONNOUSERSITE"] = "1"
                     env["SPARK_BASE_URL"] = f"http://127.0.0.1:{port}/v1"
                     run_cmd(
                         [

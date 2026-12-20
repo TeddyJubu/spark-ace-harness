@@ -519,3 +519,174 @@ def test_compute_assistant_nll_and_server_cmd_and_modal_syntax():
     for script_name in ("prune_spark.py", "recover_and_export.py", "modal_prune.py"):
         src = (Path(__file__).resolve().parent / script_name).read_text(encoding="utf-8")
         ast.parse(src, filename=script_name)
+
+
+def _eval_ast_expr(node: ast.AST, env: dict[str, object]) -> object:
+    if isinstance(node, ast.Constant):
+        return node.value
+    if isinstance(node, ast.Name) and node.id in env:
+        return env[node.id]
+    raise AssertionError(f"Unsupported AST expression in decorator: {ast.dump(node)}")
+
+
+def test_modal_prune_decorators_and_volume_sync():
+    modal_path = Path(__file__).resolve().parent / "modal_prune.py"
+    src = modal_path.read_text(encoding="utf-8")
+    tree = ast.parse(src, filename="modal_prune.py")
+
+    # Collect top-level constant assignments
+    consts: dict[str, object] = {}
+    for stmt in tree.body:
+        if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name):
+            if isinstance(stmt.value, ast.Constant):
+                consts[stmt.targets[0].id] = stmt.value.value
+
+    funcs = {node.name: node for node in tree.body if isinstance(node, ast.FunctionDef)}
+    assert "build_cuda_llama_server" in funcs
+    assert "run_deep_pruning" in funcs
+    assert "main" in funcs
+
+    def get_modal_func_kwargs(fn: ast.FunctionDef) -> dict[str, object]:
+        for dec in fn.decorator_list:
+            if (
+                isinstance(dec, ast.Call)
+                and isinstance(dec.func, ast.Attribute)
+                and dec.func.attr == "function"
+            ):
+                out: dict[str, object] = {}
+                for kw in dec.keywords:
+                    if kw.arg in ("gpu", "cpu", "memory", "timeout"):
+                        out[kw.arg] = _eval_ast_expr(kw.value, consts)
+                return out
+        raise AssertionError(f"Missing @app.function decorator on {fn.name}")
+
+    def has_attr_call(fn: ast.FunctionDef, obj_name: str, attr_name: str) -> bool:
+        for node in ast.walk(fn):
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and isinstance(node.func.value, ast.Name)
+                and node.func.value.id == obj_name
+                and node.func.attr == attr_name
+            ):
+                return True
+        return False
+
+    # 1. CPU-only CUDA builder checks
+    build_fn = funcs["build_cuda_llama_server"]
+    build_kw = get_modal_func_kwargs(build_fn)
+    assert build_kw.get("gpu") is None, "build_cuda_llama_server must be CPU-only (no gpu=)"
+    assert isinstance(build_kw.get("cpu"), int) and build_kw["cpu"] >= 8
+    assert isinstance(build_kw.get("memory"), int) and build_kw["memory"] >= 16384
+    assert isinstance(build_kw.get("timeout"), int) and build_kw["timeout"] >= 1200
+    assert has_attr_call(build_fn, "vol", "commit"), "build_cuda_llama_server must call vol.commit()"
+
+    # 2. L4 runner checks
+    run_fn = funcs["run_deep_pruning"]
+    run_kw = get_modal_func_kwargs(run_fn)
+    assert run_kw.get("gpu") == "L4"
+    assert isinstance(run_kw.get("cpu"), int) and run_kw["cpu"] >= 4
+    assert isinstance(run_kw.get("memory"), int) and run_kw["memory"] >= 16384
+    assert isinstance(run_kw.get("timeout"), int) and run_kw["timeout"] >= 1200
+    assert has_attr_call(run_fn, "vol", "reload"), "run_deep_pruning must call vol.reload()"
+    assert has_attr_call(run_fn, "vol", "commit"), "run_deep_pruning must call vol.commit()"
+
+    # Ensure L4 asset resolver never compiles with cmake/ninja
+    resolver_src = ast.get_source_segment(src, funcs["_resolve_prebuilt_assets"]) or ""
+    assert "cmake" not in resolver_src.lower()
+
+    # 3. Local entrypoint runs build_cuda_llama_server.remote() before run_deep_pruning.remote()
+    main_src = ast.get_source_segment(src, funcs["main"]) or ""
+    idx_build = main_src.find("build_cuda_llama_server.remote(")
+    idx_run = main_src.find("run_deep_pruning.remote(")
+    assert 0 <= idx_build < idx_run, "main() must call build_cuda_llama_server.remote() before run_deep_pruning.remote()"
+
+
+def test_modal_prune_stub_linker_safety_and_prebuilt_guard(monkeypatch, tmp_path: Path):
+    import importlib
+    import sys
+    import types
+
+    # Provide a lightweight modal stub so we can import and unit-test modal_prune helpers locally ($0).
+    class _FakeImage:
+        def __getattr__(self, _name):
+            return lambda *a, **kw: self
+
+    class _FakeApp:
+        def __init__(self, _name):
+            pass
+
+        def function(self, *a, **kw):
+            return lambda fn: fn
+
+        def local_entrypoint(self, *a, **kw):
+            return lambda fn: fn
+
+    fake_modal = types.ModuleType("modal")
+    fake_modal.App = _FakeApp  # type: ignore[attr-defined]
+    fake_modal.Volume = SimpleNamespace(from_name=lambda *a, **kw: SimpleNamespace(reload=lambda: None, commit=lambda: None))  # type: ignore[attr-defined]
+    fake_modal.Image = SimpleNamespace(from_registry=lambda *a, **kw: _FakeImage())  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "modal", fake_modal)
+    sys.modules.pop("scripts.pruning.modal_prune", None)
+
+    mp = importlib.import_module("scripts.pruning.modal_prune")
+
+    # 1. CMake configure command must use link-time -rpath-link for stubs and NEVER runtime -rpath to stubs.
+    stub_dir = "/tmp/cuda-link-stubs-unit"
+    cmd = mp._build_cmake_configure_cmd(stub_dir)
+    assert "-DCMAKE_CUDA_ARCHITECTURES=89" in cmd
+    assert "-DCMAKE_SKIP_BUILD_RPATH=ON" in cmd
+    assert f"-Wl,-rpath-link,{stub_dir}" in cmd
+    assert f"-Wl,-rpath-link,{mp.CUDA_STUBS_DIR}" in cmd
+    assert f"-Wl,-rpath,{mp.CUDA_LIB_DIR} " in cmd
+    assert f"-Wl,-rpath,{mp.CUDA_STUBS_DIR}" not in cmd
+    assert f"-Wl,-rpath,{stub_dir}" not in cmd
+
+    # 2. _verify_no_stub_rpath accepts clean ELF + rejects stub RUNPATH or stub ldd resolution.
+    fake_bin = tmp_path / "llama-server"
+    fake_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+    fake_bin.chmod(0o755)
+
+    def _mock_sh_clean(c: str, **_kw) -> str:
+        if c.startswith("readelf"):
+            return " 0x000000000000001d (RUNPATH) Library runpath: [/usr/local/cuda/lib64]\n"
+        return "\tlibcuda.so.1 => not found\n\tlibcudart.so.12 => /usr/local/cuda/lib64/libcudart.so.12\n"
+
+    monkeypatch.setattr(mp, "_sh", _mock_sh_clean)
+    res = mp._verify_no_stub_rpath(fake_bin)
+    assert res["ldd_clean"] == "true"
+
+    def _mock_sh_bad_rpath(c: str, **_kw) -> str:
+        if c.startswith("readelf"):
+            return " 0x000000000000001d (RUNPATH) Library runpath: [/usr/local/cuda/lib64/stubs]\n"
+        return ""
+
+    monkeypatch.setattr(mp, "_sh", _mock_sh_bad_rpath)
+    with pytest.raises(RuntimeError, match="forbidden stub RPATH"):
+        mp._verify_no_stub_rpath(fake_bin)
+
+    # 3. _verify_l4_cuda_driver_linkage accepts real driver and rejects stubs or missing driver.
+    monkeypatch.setattr(
+        mp,
+        "_sh",
+        lambda *_a, **_kw: "\tlibcuda.so.1 => /usr/lib/x86_64-linux-gnu/libcuda.so.1 (0x00007f)\n",
+    )
+    mp._verify_l4_cuda_driver_linkage(fake_bin)
+
+    monkeypatch.setattr(mp, "_sh", lambda *_a, **_kw: "\tlibcuda.so.1 => not found\n")
+    with pytest.raises(RuntimeError, match="could not find real NVIDIA driver"):
+        mp._verify_l4_cuda_driver_linkage(fake_bin)
+
+    monkeypatch.setattr(mp, "_sh", lambda *_a, **_kw: "\tlibcuda.so.1 => /usr/local/cuda/lib64/stubs/libcuda.so\n")
+    with pytest.raises(RuntimeError, match="resolved CUDA stubs"):
+        mp._verify_l4_cuda_driver_linkage(fake_bin)
+
+    # 4. _resolve_prebuilt_assets refuses to compile on L4 if binaries are missing.
+    work = tmp_path / "work"
+    (work / "base_hf").mkdir(parents=True)
+    (work / "base_hf/config.json").write_text("{}", encoding="utf-8")
+    (work / "llama.cpp").mkdir(parents=True)
+    (work / "llama.cpp/convert_hf_to_gguf.py").write_text("", encoding="utf-8")
+    with pytest.raises(RuntimeError, match="Refusing to compile on L4 GPU"):
+        mp._resolve_prebuilt_assets(work)
+

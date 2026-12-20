@@ -35,21 +35,23 @@ Base Q4_K_M gate: strictly `< 1,107,458,944` bytes (`1,056.2 MiB`).
 /opt/homebrew/bin/python3.13 -m pytest scripts/pruning/test_pruning.py -v
 ```
 
-## Modal L4 Execution & Cost Estimate (GPU Owner Handoff)
+## Modal Execution & Cost Estimate (GPU Owner Handoff)
 
-- **Hardware:** Modal `L4` (`$0.80 / hr` = `$0.000222 / s`), volume `spark-loop-a` (reuses cached `/vol/work/base_hf`, `/vol/work/llama.cpp`, `/vol/work/repo`, `/vol/work/pyvenv`).
-- **Hard Timeout Guard:** `2400s` (40 min) → worst-case ceiling **`$0.53`**, ~10× under the `$5.00` cap.
-- **Estimated Wall Time & Cost (1 run):**
-  - One-time CUDA `llama-server` SM-89 build + `base-Q4_K_M.gguf` export (cached on `/vol/work` for all subsequent runs): ~5–7 min (`~$0.07–$0.09`).
-  - Wanda calibration (64 synthetic trajectories, no backward): ~15–25s.
-  - BF16 LoRA recovery (`r=32, alpha=64, dropout=0.10`, 3 epochs with epoch-level best-val-NLL selection) + CPU merge: ~2.5–3.5 min.
-  - Pruned F16 → `Q4_K_M` export + size gate check: ~45s.
-  - 16-task val NLL (base + pre-recovery + recovered): ~30s.
-  - Fast CUDA `llama-server` benchmark (base vs pruned, 8 val tasks each at ~5–8s/task, fixing iteration 1's slow PyTorch eager `hf_server.py` 90s timeout bug): ~1.5–2.5 min.
-  - **Total cold first run:** ~12–16 min (**~$0.16–$0.22**).
-  - **Total warm follow-up run (ablation):** ~5–8 min (**~$0.07–$0.11**).
+Two-stage Modal orchestration in `scripts/pruning/modal_prune.py` ensures CUDA compilation **never** bills L4 GPU time:
 
-### Launch Commands (Do NOT run until GPU Owner approves)
+1. **`build_cuda_llama_server` (CPU-only: `cpu=16, memory=32768, timeout=1800`, NO `gpu`):**
+   - Fast no-op (~3–5s) when `/vol/work/llama.cpp/build-cuda/bin/{llama-server,llama-quantize}` already exist.
+   - Reuses any partial `/vol/work/llama.cpp/build-cuda` ninja cache (e.g. Attempt 1's 51/147 compiled CUDA files), builds remaining targets at `-j 16` with SM-89 + link-time-only CUDA stubs (`-DCMAKE_SKIP_BUILD_RPATH=ON` + `-Wl,-rpath-link,...`), verifies `readelf -d`/`ldd` contain zero stub runtime paths, and calls `vol.commit()`.
+   - Estimated wall time & cost: ~2–4 min on 16 vCPU / 32 GiB (**~$0.03–$0.07**; `$0.00` GPU).
+2. **`run_deep_pruning` (L4 GPU: `gpu="L4", cpu=8, memory=32768, timeout=2400`):**
+   - Calls `vol.reload()` at startup, verifies `ldd` resolves the real NVIDIA driver `libcuda.so.1`, and refuses to compile on L4.
+   - Runs Wanda calibration (~15–25s) → BF16 LoRA recovery (`r=32, alpha=64, dropout=0.10`, 3 epochs with best-val-NLL checkpointing) + CPU merge (~2–3 min) → `Q4_K_M` export + size gate (`< 1,107,458,944` B) (~45s; +45s once for cached `base-Q4_K_M.gguf`) → 16-task val NLL (~30s) → fast CUDA `llama-server` benchmark (~1.5–2.5 min).
+   - Hard timeout guard: `2400s` (40 min).
+   - Estimated wall time & cost:
+     - **Attempt 2 (finishing partial build + first L4 run):** ~2–3 min CPU build (`~$0.04`) + ~6–9 min L4 (`~$0.10–$0.20`) = **~$0.14–$0.24 total** (well inside the `$4.858` remaining budget of the `$5.00` cap).
+     - **Warm follow-up ablations (build cached):** ~5s CPU no-op + ~5–7 min L4 = **~$0.08–$0.16 total**.
+
+### Launch Commands (GPU Owner only — runs both stages automatically)
 
 ```sh
 # 1. Default FFN-only structured pruning (6656 -> 4608, 28 layers, Wanda)

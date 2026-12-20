@@ -97,12 +97,16 @@ image = (
 )
 
 
+DEFAULT_LOG_TAIL_CHARS = 40000
+
+
 def _sh(
     cmd: str,
     cwd: Path | str | None = None,
     env: dict[str, str] | None = None,
     timeout: int | None = None,
     check: bool = True,
+    max_output_chars: int = DEFAULT_LOG_TAIL_CHARS,
 ) -> str:
     print("+", cmd, flush=True)
     proc = subprocess.run(
@@ -117,19 +121,40 @@ def _sh(
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
     )
-    if proc.stdout:
-        print(proc.stdout[-10000:], flush=True)
+    out = proc.stdout or ""
+    if out:
+        print(out[-max_output_chars:], flush=True)
     if check and proc.returncode != 0:
-        raise RuntimeError(f"Command failed (rc={proc.returncode}): {cmd}")
-    return proc.stdout or ""
+        tail = out[-max_output_chars:]
+        raise RuntimeError(f"Command failed (rc={proc.returncode}): {cmd}\n--- output tail ---\n{tail}")
+    return out
+
+
+def _clean_stale_ui_assets(cuda_build: Path) -> list[str]:
+    """Remove stale prebuilt UI assets inside build-cuda/tools/ui without touching CUDA objects."""
+    removed: list[str] = []
+    ui_dir = cuda_build / "tools/ui"
+    dist_dir = ui_dir / "dist"
+    if dist_dir.exists():
+        shutil.rmtree(dist_dir)
+        removed.append(str(dist_dir))
+    for stamp_name in (".ui-stamp", ".ui-embed.sha256"):
+        stamp_path = ui_dir / stamp_name
+        if stamp_path.exists():
+            stamp_path.unlink()
+            removed.append(str(stamp_path))
+    if removed:
+        print(f"Cleaned stale UI assets (preserving build-cuda objects): {removed}", flush=True)
+    return removed
 
 
 def _build_cmake_configure_cmd(stub_link_dir: str) -> str:
-    """Build CMake configure flags for GPU-less CUDA SM-89 build with zero stub RPATH."""
+    """Build CMake configure flags for GPU-less CUDA SM-89 build with zero stub RPATH and no UI."""
     # -DCMAKE_SKIP_BUILD_RPATH=ON stops CMake from embedding /usr/local/cuda/lib64/stubs into DT_RUNPATH.
-    # -Wl,-rpath-link,... is link-time only (never written to ELF RPATH/RUNPATH), while
+    # -L and -Wl,-rpath-link are link-time only (never written to ELF RPATH/RUNPATH), while
     # -Wl,-rpath,/usr/local/cuda/lib64 points only at the real CUDA runtime libraries.
     link_flags = (
+        f"-L{stub_link_dir} "
         f"-Wl,-rpath,{CUDA_LIB_DIR} "
         f"-Wl,-rpath-link,{stub_link_dir} "
         f"-Wl,-rpath-link,{CUDA_STUBS_DIR}"
@@ -149,6 +174,8 @@ def _build_cmake_configure_cmd(stub_link_dir: str) -> str:
         "-DLLAMA_BUILD_SERVER=ON "
         "-DLLAMA_BUILD_TOOLS=ON "
         "-DLLAMA_BUILD_COMMON=ON "
+        "-DLLAMA_BUILD_UI=OFF "
+        "-DLLAMA_USE_PREBUILT_UI=OFF "
         "-DBUILD_SHARED_LIBS=OFF"
     )
 
@@ -228,6 +255,9 @@ def build_cuda_llama_server(force_rebuild: bool = False) -> dict:
 
     if force_rebuild and cuda_build.exists():
         shutil.rmtree(cuda_build, ignore_errors=True)
+    else:
+        # Remove stale prebuilt UI assets without touching libggml-cuda.a or CUDA objects.
+        _clean_stale_ui_assets(cuda_build)
 
     # Cap ninja jobs to BUILD_CPU_COUNT so nvcc (1-1.5 GiB/job) stays well within 32 GiB RAM.
     jobs = min(BUILD_CPU_COUNT, os.cpu_count() or BUILD_CPU_COUNT)
@@ -245,18 +275,18 @@ def build_cuda_llama_server(force_rebuild: bool = False) -> dict:
 
         reused_cache = (cuda_build / "build.ninja").is_file()
         try:
-            # Re-run CMake configure on existing build-cuda to switch link flags to stubs
-            # without invalidating previously compiled .cu.o object files.
+            # Re-run CMake configure on existing build-cuda to update LLAMA_USE_PREBUILT_UI=OFF
+            # and stub link flags without invalidating compiled libggml-cuda.a / .cu.o files.
             _sh(cfg_cmd, cwd=llama_dir, env=build_env, timeout=240)
-            _sh(build_cmd, cwd=llama_dir, env=build_env, timeout=1500)
-        except Exception as inc_exc:
+        except Exception as cfg_exc:
             if not reused_cache:
                 raise
-            print(f"Incremental build failed ({inc_exc!r}); wiping build-cuda for clean rebuild", flush=True)
+            print(f"Incremental cmake configure failed ({cfg_exc!r}); wiping build-cuda for clean configure", flush=True)
             shutil.rmtree(cuda_build, ignore_errors=True)
             reused_cache = False
             _sh(cfg_cmd, cwd=llama_dir, env=build_env, timeout=240)
-            _sh(build_cmd, cwd=llama_dir, env=build_env, timeout=1500)
+
+        _sh(build_cmd, cwd=llama_dir, env=build_env, timeout=1500)
     finally:
         shutil.rmtree(stub_link_dir, ignore_errors=True)
 

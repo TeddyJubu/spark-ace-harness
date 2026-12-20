@@ -631,18 +631,71 @@ def test_modal_prune_stub_linker_safety_and_prebuilt_guard(monkeypatch, tmp_path
 
     mp = importlib.import_module("scripts.pruning.modal_prune")
 
-    # 1. CMake configure command must use link-time -rpath-link for stubs and NEVER runtime -rpath to stubs.
+    # 1. CMake configure command must disable prebuilt UI, use link-time stubs, and NEVER set stub RPATH.
     stub_dir = "/tmp/cuda-link-stubs-unit"
     cmd = mp._build_cmake_configure_cmd(stub_dir)
     assert "-DCMAKE_CUDA_ARCHITECTURES=89" in cmd
     assert "-DCMAKE_SKIP_BUILD_RPATH=ON" in cmd
+    assert "-DLLAMA_USE_PREBUILT_UI=OFF" in cmd
+    assert "-DLLAMA_BUILD_UI=OFF" in cmd
+    assert f"-L{stub_dir}" in cmd
     assert f"-Wl,-rpath-link,{stub_dir}" in cmd
     assert f"-Wl,-rpath-link,{mp.CUDA_STUBS_DIR}" in cmd
     assert f"-Wl,-rpath,{mp.CUDA_LIB_DIR} " in cmd
     assert f"-Wl,-rpath,{mp.CUDA_STUBS_DIR}" not in cmd
     assert f"-Wl,-rpath,{stub_dir}" not in cmd
 
-    # 2. _verify_no_stub_rpath accepts clean ELF + rejects stub RUNPATH or stub ldd resolution.
+    # 2. _clean_stale_ui_assets removes tools/ui/dist and .ui-stamp while preserving libggml-cuda.a & build.ninja.
+    fake_build = tmp_path / "build-cuda"
+    ui_dist_app = fake_build / "tools/ui/dist/_app"
+    ui_dist_app.mkdir(parents=True)
+    (ui_dist_app / "bundle.js").write_text("// stale prebuilt ui", encoding="utf-8")
+    (fake_build / "tools/ui/.ui-stamp").write_text("stamp", encoding="utf-8")
+    (fake_build / "tools/ui/.ui-embed.sha256").write_text("sha", encoding="utf-8")
+    cuda_lib = fake_build / "ggml/src/ggml-cuda/libggml-cuda.a"
+    cuda_lib.parent.mkdir(parents=True)
+    cuda_lib.write_bytes(b"CUDA_ARCHIVE_BYTES")
+    ninja_file = fake_build / "build.ninja"
+    ninja_file.write_text("# ninja cache\n", encoding="utf-8")
+
+    removed = mp._clean_stale_ui_assets(fake_build)
+    assert not (fake_build / "tools/ui/dist").exists()
+    assert not (fake_build / "tools/ui/.ui-stamp").exists()
+    assert not (fake_build / "tools/ui/.ui-embed.sha256").exists()
+    assert len(removed) == 3
+    assert cuda_lib.is_file() and cuda_lib.read_bytes() == b"CUDA_ARCHIVE_BYTES"
+    assert ninja_file.is_file()
+
+    # 3. build_cuda_llama_server preserves build-cuda when cmake configure succeeds (only wipes if configure fails).
+    src = (Path(__file__).resolve().parent / "modal_prune.py").read_text(encoding="utf-8")
+    tree = ast.parse(src, filename="modal_prune.py")
+    build_fn = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "build_cuda_llama_server")
+    build_src = ast.get_source_segment(src, build_fn) or ""
+    assert "_clean_stale_ui_assets(cuda_build)" in build_src
+    idx_clean = build_src.find("_clean_stale_ui_assets(cuda_build)")
+    idx_cfg = build_src.find("_sh(cfg_cmd")
+    idx_build = build_src.find("_sh(build_cmd")
+    assert 0 <= idx_clean < idx_cfg < idx_build
+    # Ensure build_cmd runs OUTSIDE the try/except that wipes build-cuda on configure failure.
+    try_nodes = [n for n in ast.walk(build_fn) if isinstance(n, ast.Try) and n.handlers]
+    cfg_wipe_tries = [
+        t for t in try_nodes
+        if any("shutil.rmtree(cuda_build" in (ast.get_source_segment(src, h) or "") for h in t.handlers)
+    ]
+    assert len(cfg_wipe_tries) == 1
+    assert "_sh(build_cmd" not in (ast.get_source_segment(src, cfg_wipe_tries[0]) or "")
+
+    # 4. _sh exposes raised error tail (>= 40,000 chars) so CUDA-stub link errors are never truncated early.
+    assert mp.DEFAULT_LOG_TAIL_CHARS >= 40000
+    with pytest.raises(RuntimeError) as exc_info:
+        mp._sh(
+            f"{sys.executable} -c \"print('A' * 25000); print('CUDA_LINK_ERR_MARKER'); raise SystemExit(1)\""
+        )
+    err_text = str(exc_info.value)
+    assert "CUDA_LINK_ERR_MARKER" in err_text
+    assert len(err_text) > 25000
+
+    # 5. _verify_no_stub_rpath accepts clean ELF + rejects stub RUNPATH or stub ldd resolution.
     fake_bin = tmp_path / "llama-server"
     fake_bin.write_text("#!/bin/sh\n", encoding="utf-8")
     fake_bin.chmod(0o755)
@@ -665,7 +718,7 @@ def test_modal_prune_stub_linker_safety_and_prebuilt_guard(monkeypatch, tmp_path
     with pytest.raises(RuntimeError, match="forbidden stub RPATH"):
         mp._verify_no_stub_rpath(fake_bin)
 
-    # 3. _verify_l4_cuda_driver_linkage accepts real driver and rejects stubs or missing driver.
+    # 6. _verify_l4_cuda_driver_linkage accepts real driver and rejects stubs or missing driver.
     monkeypatch.setattr(
         mp,
         "_sh",
@@ -681,7 +734,7 @@ def test_modal_prune_stub_linker_safety_and_prebuilt_guard(monkeypatch, tmp_path
     with pytest.raises(RuntimeError, match="resolved CUDA stubs"):
         mp._verify_l4_cuda_driver_linkage(fake_bin)
 
-    # 4. _resolve_prebuilt_assets refuses to compile on L4 if binaries are missing.
+    # 7. _resolve_prebuilt_assets refuses to compile on L4 if binaries are missing.
     work = tmp_path / "work"
     (work / "base_hf").mkdir(parents=True)
     (work / "base_hf/config.json").write_text("{}", encoding="utf-8")

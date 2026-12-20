@@ -6,7 +6,7 @@
 
 <h1>SparkACEHarness</h1>
 
-<p><sub><strong>端云非对称 · 高下限、低负担的端侧 Agent Harness</strong></sub></p>
+<p><sub><strong>Edge Models Need Edge-Native Agent Harnesses · 高下限、低负担的端侧 Agent Harness</strong></sub></p>
 
 <br/>
 
@@ -240,7 +240,7 @@ pnpm web
 
 | 文档 | 内容 |
 |:---|:---|
-| [技术白皮书](docs/whitepaper/SPARK-ACE-HARNESS-WHITEPAPER.zh-CN.md) | 端侧 Agent Harness 工程标准、L1–L4 成熟度模型、总体架构与 OfficeBench / 脱敏实测（[English](docs/whitepaper/SPARK-ACE-HARNESS-WHITEPAPER.md)） |
+| [技术白皮书](docs/whitepaper/SPARK-ACE-HARNESS-WHITEPAPER.zh-CN.md) | *Edge Models Need Edge-Native Agent Harnesses* — 端侧 Agent Harness 工程标准、L1–L4 成熟度模型、总体架构与 OfficeBench / 脱敏实测（[English](docs/whitepaper/SPARK-ACE-HARNESS-WHITEPAPER.md)） |
 | [机制详解](docs/MECHANISMS.md) | 端侧四层护栏的工程设计、阈值依据与实测分析 |
 | [本机推理](docs/LOCAL-INFERENCE-VULKAN.md) | macOS Metal、Windows 核显 Vulkan 与 DSpark 生成加速规范及实测 |
 | [架构说明](docs/ARCHITECTURE.md) | 单轮隔离模型、生命周期挂载点、事件协议与本地安全边界 |

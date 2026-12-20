@@ -6,7 +6,7 @@
 
 <h1>SparkACEHarness</h1>
 
-<p><sub><strong>Edge–Cloud Asymmetry · High-Floor, Low-Burden On-Device Agent Harness</strong></sub></p>
+<p><sub><strong>Edge Models Need Edge-Native Agent Harnesses · High-Floor, Low-Burden Runtime for 1.7B Local Models</strong></sub></p>
 
 <br/>
 
@@ -240,7 +240,7 @@ Engineering specifications, capability packages, threshold rationale, and benchm
 
 | Document | Contents |
 |:---|:---|
-| [Technical Whitepaper](docs/whitepaper/SPARK-ACE-HARNESS-WHITEPAPER.md) | On-device agent harness standards, L1–L4 maturity model, architecture, and OfficeBench / redaction benchmarks ([简体中文](docs/whitepaper/SPARK-ACE-HARNESS-WHITEPAPER.zh-CN.md)) |
+| [Spark-ACE Whitepaper](docs/whitepaper/SPARK-ACE-HARNESS-WHITEPAPER.md) | *Edge Models Need Edge-Native Agent Harnesses* — engineering standards, L1–L4 maturity model, architecture, and OfficeBench / redaction benchmarks ([简体中文](docs/whitepaper/SPARK-ACE-HARNESS-WHITEPAPER.zh-CN.md)) |
 | [Mechanisms](docs/MECHANISMS.md) | Engineering design, threshold rationale, and empirical evidence across all four layers |
 | [Local Inference](docs/LOCAL-INFERENCE-VULKAN.md) | macOS Metal, Windows iGPU Vulkan & DSpark generation acceleration specification and benchmarks |
 | [Architecture](docs/ARCHITECTURE.md) | Per-turn process isolation, lifecycle hooks, event protocol, and local security boundary |

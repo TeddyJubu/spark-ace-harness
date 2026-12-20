@@ -119,7 +119,10 @@ test('downloads, verifies SHA-256, atomically publishes, and removes the privacy
     assert.equal(started.status, 'ok')
     assert.equal(started.packageDownload.state, 'downloading')
 
-    await waitFor(() => service.readSettings().readiness.modelPackage === true)
+    await waitFor(() => {
+      const { readiness } = service.readSettings()
+      return readiness.modelPackage === true && readiness.packageDownload === null
+    })
     const after = service.readSettings()
     assert.equal(after.readiness.packageManaged, true)
     assert.equal(after.readiness.packageDownload, null)
@@ -265,7 +268,10 @@ test('auto-reuses a matching local ModelScope cache without network traffic', as
     assert.equal(started.status, 'ok')
     assert.equal(started.packageDownload.source, 'cache')
 
-    await waitFor(() => service.readSettings().readiness.modelPackage === true)
+    await waitFor(() => {
+      const { readiness } = service.readSettings()
+      return readiness.modelPackage === true && readiness.packageDownload === null
+    })
     assert.equal(networkCalls, 0)
     assert.deepEqual(
       await readFile(path.join(assetsRoot, 'model-package', 'tokenizer/tokenizer.json')),

@@ -2,9 +2,9 @@
 
 <p><img src="../assets/logo.svg" alt="SparkACEHarness Logo" width="52" /></p>
 
-<h1>Spark-ACE: Harness Is All You Need</h1>
+<h1>Edge Models Need Edge-Native Agent Harnesses: The Spark-ACE Whitepaper</h1>
 
-<p><strong>Engineering Standards and Technical Whitepaper for On-Device Agent Harnesses on Resource-Constrained Hardware</strong></p>
+<p><strong>Engineering Standards and Reference Architecture for On-Device Agent Harnesses on Resource-Constrained Hardware</strong></p>
 
 <p>
   <kbd>Technical Whitepaper</kbd> &nbsp;
@@ -26,7 +26,7 @@
 
 ---
 
-> **Thesis**: `Spark-ACE: Harness Is All You Need`  
+> **Thesis**: `Edge Models Need Edge-Native Agent Harnesses`  
 > **Core Principle**: Edge–Cloud Asymmetry · High-Floor, Low-Burden Deterministic On-Device Execution · Trusted Edge–Cloud Collaboration  
 > **Open-Source Base Models**: [`XHToken/Spark-X2.6-1.7B`](https://www.modelscope.cn/models/XHToken/Spark-X2.6-1.7B-GGUF) / `XHToken/Spark-X2.6-4B` (Apache-2.0 · aligned with official Hugging Face model cards)  
 > **Reference Implementation**: [`XHToken/spark-ace-harness`](https://github.com/XHToken/spark-ace-harness)
@@ -334,7 +334,7 @@ On thin-and-light laptops without discrete GPUs, unified memory (UMA) bandwidth 
 | [`packages/skill-cloud-edge-v0.1`](../../packages/skill-cloud-edge-v0.1/) | **Cloud-to-Edge Skill Kit** | `skill-from-success` meta-skill (v1.4.0), edge acceptance standard, framework guide, and cross-month reconciliation case |
 | [`packages/privacy-gateway`](../../packages/privacy-gateway/) | **Same-Base Redaction Gateway** | Dual-channel rule + model + policy redaction engine, PyTorch & native C++/GGUF span-head inference, CLI & Web worker |
 | [`benchmarks/officebench`](../../benchmarks/officebench/) | **Spark-ACE OfficeBench V1.1** | 20-task multi-format archive, SHA-256 verification, zero-dep `prepare.py` runner, and offline reference baseline |
-| `XHToken/Spark-X2.6-*` (HF / ModelScope) | **Base Models & Paired Assets** | `Spark-X2.6-1.7B` / `4B` weights, `DSpark` draft packages, and upcoming paired redaction LoRA + span-head packages |
+| `XHToken/Spark-X2.6-*` (HF / ModelScope) | **Base Models & Paired Assets** | `Spark-X2.6-1.7B` / `4B` weights, `DSpark` draft packages, and the paired [`Spark-X2.6-1.7B-deidentification`](https://www.modelscope.cn/models/XHToken/Spark-X2.6-1.7B-deidentification) LoRA + span-head package |
 | Community Roadmap | **Local Personal KB & Vertical Skills** | High-SNR local personal knowledge base tuned for small context windows and domain-specific declarative skills |
 
 ---
@@ -451,7 +451,7 @@ pnpm web
 
 ```bibtex
 @misc{sparkaceharness2026,
-  title        = {Spark-ACE: Harness Is All You Need — Engineering Standards and Reference Architecture for On-Device Agent Harnesses},
+  title        = {Edge Models Need Edge-Native Agent Harnesses: The Spark-ACE Whitepaper},
   author       = {XHToken Authors},
   year         = {2026},
   month        = {December},

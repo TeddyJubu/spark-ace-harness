@@ -1,7 +1,7 @@
 {
   "name": "sparkaceharness-workspace",
   "version": "0.1.0",
-  "description": "Edge-Cloud Asymmetry reference paradigm and production on-device agent harness for 1.7B-class local models.",
+  "description": "Edge models need edge-native agent harnesses — SparkACEHarness for 1.7B-class local models.",
   "license": "Apache-2.0",
   "homepage": "https://github.com/XHToken/spark-ace-harness",
   "repository": {

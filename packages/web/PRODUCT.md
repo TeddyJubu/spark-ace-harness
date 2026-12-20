@@ -32,7 +32,7 @@ Runs on a laptop (macOS Apple silicon, Windows x64), 16 GB memory is enough. Ses
 
 ## Brand Commitments
 
-- Name: SparkACEHarness. Tagline "Spark ACE Harness is all you need"; hero line 小模型，干大活。
+- Name: SparkACEHarness. Tagline "Edge Models Need Edge-Native Agent Harnesses"; hero line 小模型，干大活。
 - Mark: iFlytek-blue dual-bracket Spark S monogram (`components/SparkMark.jsx`).
 - The interface reuses the deepseek-harness client's layout, tokens and components (MIT, `src/ui`) and keeps that skeleton; no DeepSeek branding.
 

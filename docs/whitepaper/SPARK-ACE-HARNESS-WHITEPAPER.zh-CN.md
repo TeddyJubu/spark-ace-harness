@@ -2,7 +2,7 @@
 
 <p><img src="../assets/logo.svg" alt="SparkACEHarness Logo" width="52" /></p>
 
-<h1>Spark-ACE: Harness Is All You Need</h1>
+<h1>Edge Models Need Edge-Native Agent Harnesses: The Spark-ACE Whitepaper</h1>
 
 <p><strong>面向低算力终端的端侧 Agent Harness 工程标准与技术白皮书</strong></p>
 
@@ -26,7 +26,7 @@
 
 ---
 
-> **开源主张**：`Spark-ACE: Harness Is All You Need`  
+> **核心主张**：`Edge Models Need Edge-Native Agent Harnesses`  
 > **核心命题**：端云非对称第一性原理 · 高下限、低负担端侧确定性执行外框标准 · 端云协同可信演进体系  
 > **开源底座**：[`XHToken/Spark-X2.6-1.7B`](https://www.modelscope.cn/models/XHToken/Spark-X2.6-1.7B-GGUF) / `XHToken/Spark-X2.6-4B`（Apache-2.0 协议 · 官方模型卡基准对齐）  
 > **开源实现**：[`XHToken/spark-ace-harness`](https://github.com/XHToken/spark-ace-harness)
@@ -350,7 +350,7 @@ SparkACEHarness 中的每一项机制均直接源自真实端侧失败轨迹的�
 
 ### 4.2 开源仓库布局与模块边界
 
-围绕 **`Spark-ACE: Harness Is All You Need`** 开源倡议，当前主仓库 [`XHToken/spark-ace-harness`](https://github.com/XHToken/spark-ace-harness) 以 Apache-2.0 协议一站式提供核心运行时、Web 工作台、端云 Skill 能力包、本地脱敏网关与办公评测套件，各模块职责清晰解耦（表 12）：
+围绕 **Spark-ACE** 端侧原生 Agent Harness 开源体系，当前主仓库 [`XHToken/spark-ace-harness`](https://github.com/XHToken/spark-ace-harness) 以 Apache-2.0 协议一站式提供核心运行时、Web 工作台、端云 Skill 能力包、本地脱敏网关与办公评测套件，各模块职责清晰解耦（表 12）：
 
 **表 12｜SparkACEHarness 开源仓库模块映射与生态演进**
 
@@ -361,7 +361,7 @@ SparkACEHarness 中的每一项机制均直接源自真实端侧失败轨迹的�
 | [`packages/skill-cloud-edge-v0.1`](../../packages/skill-cloud-edge-v0.1/) | **端云 Skill 编译与验收能力包** | 元技能 `skill-from-success`（v1.4.0）、端侧下发验收规范、技术框架与跨月对账完整参考案例 |
 | [`packages/privacy-gateway`](../../packages/privacy-gateway/) | **同基座本地隐私脱敏网关** | 规则 + 模型 + 策略双通道脱敏引擎、PyTorch 与原生 C++/GGUF 定位头推理、CLI 与 Web Worker 适配 |
 | [`benchmarks/officebench`](../../benchmarks/officebench/) | **Spark-ACE OfficeBench V1.1** | 20 题多格式办公基准归档、SHA-256 校验、零依赖隔离工作区复现脚本 `prepare.py` 与公开基线 |
-| `XHToken/Spark-X2.6-*`（HF / ModelScope） | **端侧开源底座与配套权重** | `Spark-X2.6-1.7B` / `4B` 权重、`DSpark` 加速组件及即将发布的端侧脱敏配对 LoRA + 定位头模型包 |
+| `XHToken/Spark-X2.6-*`（HF / ModelScope） | **端侧开源底座与配套权重** | `Spark-X2.6-1.7B` / `4B` 权重、`DSpark` 加速组件及已开源的 [`Spark-X2.6-1.7B-deidentification`](https://www.modelscope.cn/models/XHToken/Spark-X2.6-1.7B-deidentification) 端侧脱敏配对 LoRA + 定位头模型包 |
 | 社区演进方向（Roadmap） | **本地个人知识库与更多端侧技能** | 面向小窗口高信噪比检索的纯本地个人知识库模块、更多行业标准化声明式 Skill 生态共建 |
 
 ---
@@ -496,7 +496,7 @@ pnpm web
 
 ```bibtex
 @misc{sparkaceharness2026,
-  title        = {Spark-ACE: Harness Is All You Need — Engineering Standards and Reference Architecture for On-Device Agent Harnesses},
+  title        = {Edge Models Need Edge-Native Agent Harnesses: The Spark-ACE Whitepaper},
   author       = {XHToken Authors},
   year         = {2026},
   month        = {December},

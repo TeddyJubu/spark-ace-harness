@@ -182,3 +182,28 @@ T4 dtype fallback: `cuda_bf16_supported()` uses `is_bf16_supported(including_emu
 follows the same rule. `llama-quantize` is built CPU-only (`-DGGML_CUDA=OFF`, target `llama-quantize`).
 Keep the base model and llama.cpp outside the Drive work-dir (defaults `/content/base_hf` and
 `/content/llama.cpp`); the harness benchmark is separate (Mac free eval or a matched CUDA machine).
+
+## MacBook file-management / file-system / admin synthetic SFT data (`build_mac_admin_sft.py`)
+
+20 synthetic Mac admin families (4 train variants + 2 val variants each, real bash outputs captured
+locally; 4 error-fix rows): organize_downloads, find_duplicates, large_files_report,
+recent_files_report, bulk_rename, folder_inventory, disk_usage_report, search_content,
+archive_old_files, remove_empty_dirs, zip_backup, permissions_audit, hidden_files_audit,
+csv_cleanup, json_merge, system_info_report (read-only sw_vers/uname/sysctl/df),
+plist_audit, log_rotation, broken_symlink_audit, archive_by_month.
+
+Bundled in `scripts/pruning/data/`: `train_mac_admin_sft.jsonl` (84 rows), `val_mac_admin_sft.jsonl`
+(40 rows), `train_mac_admin_mixed_sft.jsonl` (280 rows = mac-admin twice + 112 general rows).
+
+```sh
+# Colab T4 run on the Mac-admin mixed data (after Attempt 10 session is free):
+python scripts/pruning/colab_runner.py run \
+  --work-dir /content/work/ffn5632-mac-admin \
+  --base-hf /content/base_hf --llama-dir /content/llama.cpp \
+  --data-dir scripts/pruning/data \
+  --train-data scripts/pruning/data/train_mac_admin_mixed_sft.jsonl \
+  --val-data scripts/pruning/data/val_mac_admin_sft.jsonl \
+  --mode sft --target-intermediate-size 5632 \
+  --epochs 2.0 --lr 1e-4 --lora-r 32 --lora-alpha 64 --lora-dropout 0.10 \
+  --train-all-families --download-base --build-quantize --precision-check
+```

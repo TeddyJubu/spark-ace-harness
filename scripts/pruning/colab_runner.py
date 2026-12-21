@@ -193,7 +193,13 @@ def precision_check(base_hf: Path, train_data: Path) -> dict[str, Any]:
     return result
 
 
-def resolve_data_paths(data_dir: Path, mode: str) -> dict[str, Path]:
+def resolve_data_paths(
+    data_dir: Path,
+    mode: str,
+    *,
+    train_data: str = "",
+    val_data: str = "",
+) -> dict[str, Path]:
     train_sft = data_dir / "train_sft.jsonl"
     val_sft = data_dir / "val_sft.jsonl"
     train_mixed = data_dir / "train_real_mixed_sft.jsonl"
@@ -203,8 +209,20 @@ def resolve_data_paths(data_dir: Path, mode: str) -> dict[str, Path]:
         raise FileNotFoundError(f"Missing train_sft.jsonl / val_sft.jsonl in {data_dir}")
     if mode == "sft" and val_real.is_file():
         train_pick = train_mixed if train_mixed.is_file() else (train_real if train_real.is_file() else train_sft)
-        return {"train_sft": train_sft, "val_sft": val_sft, "train_recovery": train_pick, "val_recovery": val_real}
-    return {"train_sft": train_sft, "val_sft": val_sft, "train_recovery": train_sft, "val_recovery": val_sft}
+        base = {"train_sft": train_sft, "val_sft": val_sft, "train_recovery": train_pick, "val_recovery": val_real}
+    else:
+        base = {"train_sft": train_sft, "val_sft": val_sft, "train_recovery": train_sft, "val_recovery": val_sft}
+    if train_data:
+        tp = Path(train_data).expanduser().resolve()
+        if not tp.is_file():
+            raise FileNotFoundError(f"Missing --train-data {tp}")
+        base["train_recovery"] = tp
+    if val_data:
+        vp = Path(val_data).expanduser().resolve()
+        if not vp.is_file():
+            raise FileNotFoundError(f"Missing --val-data {vp}")
+        base["val_recovery"] = vp
+    return base
 
 
 def run_pipeline(args: argparse.Namespace) -> dict[str, Any]:
@@ -219,7 +237,7 @@ def run_pipeline(args: argparse.Namespace) -> dict[str, Any]:
     work = Path(args.work_dir).expanduser().resolve()
     work.mkdir(parents=True, exist_ok=True)
     data_dir = Path(args.data_dir).expanduser().resolve()
-    paths = resolve_data_paths(data_dir, args.mode)
+    paths = resolve_data_paths(data_dir, args.mode, train_data=args.train_data, val_data=args.val_data)
     base_hf = ensure_base_hf(Path(args.base_hf).expanduser().resolve(), args.download_base)
     llama_dir = Path(args.llama_dir).expanduser().resolve()
     quant_bin = ensure_quantize_binary(llama_dir, args.build_quantize)
@@ -350,6 +368,8 @@ def build_parser() -> argparse.ArgumentParser:
     r = sub.add_parser("run", help="Run pruning/recovery/export/val-NLL on this machine")
     r.add_argument("--work-dir", required=True, help="Output dir (use Google Drive mount on Colab)")
     r.add_argument("--data-dir", default=str(REPO_ROOT / "scripts" / "pruning" / "data"))
+    r.add_argument("--train-data", default="", help="Override SFT train JSONL (e.g. scripts/pruning/data/train_mac_admin_mixed_sft.jsonl)")
+    r.add_argument("--val-data", default="", help="Override SFT val JSONL (e.g. scripts/pruning/data/val_mac_admin_sft.jsonl)")
     r.add_argument("--base-hf", default="/content/base_hf")
     r.add_argument("--llama-dir", default="/content/llama.cpp")
     r.add_argument("--run-name", default="ffn5632-l28-sft-real")

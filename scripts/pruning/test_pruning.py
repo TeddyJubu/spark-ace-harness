@@ -970,6 +970,25 @@ def test_python_runtime_health_gate_and_docx_coverage():
         text = (data_dir / name).read_text(encoding="utf-8")
         assert "teddyburtonburger" not in text
     assert "/home/user" in (data_dir / "train_real_sft.jsonl").read_text(encoding="utf-8")
+
+    # Mac admin synthetic SFT data: 20 families, 84 train (4 error-fix), 40 val, 280 mixed rows.
+    mac_train = data_dir / "train_mac_admin_sft.jsonl"
+    mac_val = data_dir / "val_mac_admin_sft.jsonl"
+    mac_mixed = data_dir / "train_mac_admin_mixed_sft.jsonl"
+    assert mac_train.is_file() and mac_val.is_file() and mac_mixed.is_file()
+    rows = [json.loads(l) for l in mac_train.read_text(encoding="utf-8").splitlines() if l.strip()]
+    assert len(rows) == 84 and len({r["family"] for r in rows}) == 20
+    assert sum(r["id"].endswith("-errorfix") for r in rows) == 4
+    assert len([l for l in mac_val.read_text(encoding="utf-8").splitlines() if l.strip()]) == 40
+    assert len([l for l in mac_mixed.read_text(encoding="utf-8").splitlines() if l.strip()]) == 280
+    for r in rows[:5]:
+        assert any(m.get("tool_calls") for m in r["messages"])
+    override = cr.resolve_data_paths(data_dir, "sft", train_data=str(mac_mixed), val_data=str(mac_val))
+    assert override["train_recovery"] == mac_mixed.resolve() and override["val_recovery"] == mac_val.resolve()
+    parsed_override = parser.parse_args(
+        ["run", "--work-dir", "/tmp/x", "--train-data", str(mac_mixed), "--val-data", str(mac_val)]
+    )
+    assert parsed_override.train_data == str(mac_mixed)
     # pip repair must use the venv's own python and pass --isolated --ignore-installed
     import subprocess as _subprocess
 

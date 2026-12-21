@@ -157,21 +157,25 @@ Put `--work-dir` on a Google Drive mount so checkpoints (`pruned_hf/`, `adapter/
 ```sh
 # 0) optional dependency install (Colab already has torch):
 python scripts/pruning/colab_runner.py run --work-dir /content/drive/MyDrive/spark-pruning/ffn5632-sft-real \
+  --base-hf /content/base_hf --llama-dir /content/llama.cpp \
   --install-deps --precision-check-only --download-base --build-quantize
 
 # 1) short T4 fp16 precision check only (3 LoRA steps, finite loss/grads):
 python scripts/pruning/colab_runner.py run --work-dir /content/drive/MyDrive/spark-pruning/ffn5632-sft-real \
+  --base-hf /content/base_hf --llama-dir /content/llama.cpp \
   --mode sft --precision-check-only --download-base --build-quantize
 
 # 2) full run (same real-SFT recipe as Attempt 9):
 python scripts/pruning/colab_runner.py run --work-dir /content/drive/MyDrive/spark-pruning/ffn5632-sft-real \
+  --base-hf /content/base_hf --llama-dir /content/llama.cpp \
   --data-dir scripts/pruning/data \
   --mode sft --target-intermediate-size 5632 \
   --epochs 3.0 --lr 1.5e-4 --lora-r 32 --lora-alpha 64 --lora-dropout 0.10 \
   --train-all-families --download-base --build-quantize --precision-check
 ```
 
-T4 dtype fallback: `select_compute_dtype()` uses bf16 on Ampere+, fp16 on T4/V100, fp32 on CPU;
-`run_pruning_pipeline(dtype="auto")` follows the same rule. `llama-quantize` is built CPU-only
-(`-DGGML_CUDA=OFF`, target `llama-quantize`); the harness benchmark is separate (Mac free eval or a
-matched CUDA machine).
+T4 dtype fallback: `cuda_bf16_supported()` uses `is_bf16_supported(including_emulation=False)` so a T4
+(emulated bf16) picks fp16; Ampere+ picks bf16; CPU picks fp32. `run_pruning_pipeline(dtype="auto")`
+follows the same rule. `llama-quantize` is built CPU-only (`-DGGML_CUDA=OFF`, target `llama-quantize`).
+Keep the base model and llama.cpp outside the Drive work-dir (defaults `/content/base_hf` and
+`/content/llama.cpp`); the harness benchmark is separate (Mac free eval or a matched CUDA machine).

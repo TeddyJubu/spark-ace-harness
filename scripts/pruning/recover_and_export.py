@@ -37,6 +37,7 @@ try:
         CHECKPOINT_AUX_FILES,
         Q4_K_ALIGNMENT,
         assert_synthetic_data_path,
+        cuda_bf16_supported,
         inject_generation_tags,
         log,
         patch_modeling_spark_for_bnb,
@@ -52,6 +53,7 @@ except ImportError:
         CHECKPOINT_AUX_FILES,
         Q4_K_ALIGNMENT,
         assert_synthetic_data_path,
+        cuda_bf16_supported,
         inject_generation_tags,
         log,
         patch_modeling_spark_for_bnb,
@@ -60,9 +62,9 @@ except ImportError:
 
 
 def select_compute_dtype() -> torch.dtype:
-    """Pick bf16 on Ampere+, fp16 on T4/V100, fp32 on CPU."""
+    """Pick bf16 on Ampere+, fp16 on T4/V100 (no emulated bf16), fp32 on CPU."""
     if torch.cuda.is_available():
-        return torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
+        return torch.bfloat16 if cuda_bf16_supported() else torch.float16
     return torch.float32
 
 

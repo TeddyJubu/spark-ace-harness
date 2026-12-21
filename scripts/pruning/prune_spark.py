@@ -86,6 +86,16 @@ def log(msg: str) -> None:
     print(f"[{time.strftime('%H:%M:%S')}] {msg}", flush=True)
 
 
+def cuda_bf16_supported() -> bool:
+    """True only for real bf16 hardware (T4's emulation counts as unsupported so we pick fp16)."""
+    if not torch.cuda.is_available():
+        return False
+    try:
+        return bool(torch.cuda.is_bf16_supported(including_emulation=False))
+    except TypeError:
+        return bool(torch.cuda.is_bf16_supported())
+
+
 def assert_synthetic_data_path(data_path: str | Path) -> None:
     """Guard against accidentally calibrating or training on OfficeBench fixtures or gold answers."""
     normalized = str(data_path).lower()
@@ -670,7 +680,7 @@ def run_pruning_pipeline(
     assert_synthetic_data_path(calibration_data)
     if dtype == "auto":
         if torch.cuda.is_available():
-            dtype = "bfloat16" if torch.cuda.is_bf16_supported() else "float16"
+            dtype = "bfloat16" if cuda_bf16_supported() else "float16"
         else:
             dtype = "float32"
     torch_dtype = getattr(torch, dtype)

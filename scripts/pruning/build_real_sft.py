@@ -17,6 +17,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -49,6 +50,13 @@ def _load_solver_code():
     return solver_code
 
 
+def _sanitize_paths(text: str) -> str:
+    """Strip personal home paths (e.g. /Users/<name>) from captured tool output."""
+    text = re.sub(r"/Users/[^/\s\"']+", "/home/user", text)
+    text = re.sub(r"/home/[^/\s\"']+/Library/", "/home/user/Library/", text)
+    return text
+
+
 def _run_bash(code: str, ws: Path, py_bin_dir: str, timeout: int = 90) -> dict[str, Any]:
     env = os.environ.copy()
     env["PATH"] = f"{py_bin_dir}:{env.get('PATH', '')}"
@@ -66,6 +74,7 @@ def _run_bash(code: str, ws: Path, py_bin_dir: str, timeout: int = 90) -> dict[s
         content = out if out else "(no output)"
     else:
         content = (err or out or f"exit code {proc.returncode}")[-4000:]
+    content = _sanitize_paths(content)
     files = sorted(p.relative_to(ws / "output").as_posix() for p in (ws / "output").rglob("*") if p.is_file())
     return {
         "returncode": proc.returncode,

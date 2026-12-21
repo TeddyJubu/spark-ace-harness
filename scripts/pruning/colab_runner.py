@@ -237,6 +237,8 @@ def run_pipeline(args: argparse.Namespace) -> dict[str, Any]:
 
     t0 = time.monotonic()
     try:
+        if args.precision_check_only:
+            args.precision_check = True
         if args.precision_check:
             report["precision_check"] = precision_check(base_hf, paths["train_recovery"])
             save_report()
@@ -346,8 +348,8 @@ def build_parser() -> argparse.ArgumentParser:
     r = sub.add_parser("run", help="Run pruning/recovery/export/val-NLL on this machine")
     r.add_argument("--work-dir", required=True, help="Output dir (use Google Drive mount on Colab)")
     r.add_argument("--data-dir", default=str(REPO_ROOT / "scripts" / "pruning" / "data"))
-    r.add_argument("--base-hf", default="")
-    r.add_argument("--llama-dir", default="")
+    r.add_argument("--base-hf", default="/content/base_hf")
+    r.add_argument("--llama-dir", default="/content/llama.cpp")
     r.add_argument("--run-name", default="ffn5632-l28-sft-real")
     r.add_argument("--mode", choices=("sft", "kl_distill"), default="sft")
     r.add_argument("--target-intermediate-size", type=int, default=5632)
@@ -377,10 +379,6 @@ def main(argv: list[str] | None = None) -> None:
         install_deps()
     work = Path(args.work_dir).expanduser().resolve()
     work.mkdir(parents=True, exist_ok=True)
-    if not args.base_hf:
-        args.base_hf = str(work / "base_hf")
-    if not args.llama_dir:
-        args.llama_dir = str(work / "llama.cpp")
     report = run_pipeline(args)
     print(json.dumps({k: v for k, v in report.items() if k not in ("pruning", "recovery", "val_nll")}, indent=2))
 

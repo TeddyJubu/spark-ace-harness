@@ -952,6 +952,20 @@ def test_python_runtime_health_gate_and_docx_coverage():
     parser = cr.build_parser()
     parsed = parser.parse_args(["run", "--work-dir", "/tmp/x", "--mode", "sft", "--precision-check"])
     assert parsed.mode == "sft" and parsed.precision_check is True
+    # Fixes from T4 check: precision-check-only implies check, T4 bf16 emulation rejected,
+    # base/llama paths default outside Drive work-dir, data contains no personal username.
+    assert "if args.precision_check_only:\n            args.precision_check = True" in cr_src
+    assert "including_emulation=False" in (Path(__file__).resolve().parent / "prune_spark.py").read_text(encoding="utf-8")
+    assert "including_emulation=False" in cr_src or "select_compute_dtype" in cr_src
+    defaults = parser.parse_args(["run", "--work-dir", "/tmp/x"])
+    assert defaults.base_hf == "/content/base_hf" and defaults.llama_dir == "/content/llama.cpp"
+    from scripts.pruning.build_real_sft import _sanitize_paths
+
+    assert _sanitize_paths("/Users/alice/Library/x.py") == "/home/user/Library/x.py"
+    for name in ("train_real_sft.jsonl", "val_real_sft.jsonl"):
+        text = (data_dir / name).read_text(encoding="utf-8")
+        assert "teddyburtonburger" not in text
+    assert "/home/user" in (data_dir / "train_real_sft.jsonl").read_text(encoding="utf-8")
     # pip repair must use the venv's own python and pass --isolated --ignore-installed
     import subprocess as _subprocess
 

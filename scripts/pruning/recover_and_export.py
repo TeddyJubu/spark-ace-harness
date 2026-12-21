@@ -322,51 +322,59 @@ def compute_distill_step_loss(
     return total, metrics
 
 
+SANITY_PROMPTS = (
+    "Write a short Python snippet that reads `inputs/metrics.json` (a list of dicts with "
+    "`team` and `cost`), sorts by `cost` descending then `team` ascending, and writes "
+    "the top 2 items to `output/top.json`.",
+    "Write a Python function `load_config(path)` that reads a JSON object from `path` "
+    "and returns the parsed dict.",
+)
+
+
 def run_python_json_sanity_probe(model: torch.nn.Module, tokenizer: Any) -> dict[str, Any]:
-    """Run a deterministic greedy Python/JSON generation probe to catch broken-import overfitting."""
-    messages = [
-        {
-            "role": "system",
-            "content": "You are a concise Python assistant. Reply with valid Python code only.",
-        },
-        {
-            "role": "user",
-            "content": (
-                "Write a short Python snippet that reads `inputs/metrics.json` (a list of dicts with "
-                "`team` and `cost`), sorts by `cost` descending then `team` ascending, and writes "
-                "the top 2 items to `output/top.json`."
-            ),
-        },
-    ]
-    prompt = tokenizer.apply_chat_template(
-        messages,
-        tokenize=False,
-        add_generation_prompt=True,
-        enable_thinking=False,
-    )
+    """Run deterministic greedy Python/JSON generation probes (2 prompts) to catch broken code."""
     device = next(model.parameters()).device
-    enc = tokenizer(prompt, return_tensors="pt").to(device)
     was_training = model.training
     prev_cache = getattr(model.config, "use_cache", True)
     model.eval()
     model.config.use_cache = True
+    checks: list[dict[str, Any]] = []
     try:
-        with torch.no_grad():
-            out = model.generate(
-                **enc,
-                max_new_tokens=160,
-                do_sample=False,
-                pad_token_id=tokenizer.eos_token_id,
+        for user_prompt in SANITY_PROMPTS:
+            messages = [
+                {"role": "system", "content": "You are a concise Python assistant. Reply with valid Python code only."},
+                {"role": "user", "content": user_prompt},
+            ]
+            prompt = tokenizer.apply_chat_template(
+                messages,
+                tokenize=False,
+                add_generation_prompt=True,
+                enable_thinking=False,
             )
+            enc = tokenizer(prompt, return_tensors="pt").to(device)
+            with torch.no_grad():
+                out = model.generate(
+                    **enc,
+                    max_new_tokens=160,
+                    do_sample=False,
+                    pad_token_id=tokenizer.eos_token_id,
+                )
+            text = tokenizer.decode(out[0][enc.input_ids.shape[1] :], skip_special_tokens=True)
+            res = check_python_sanity_output(text)
+            res["raw_output"] = text[:1000]
+            checks.append(res)
     finally:
         model.config.use_cache = prev_cache
         model.train(was_training)
-
-    new_ids = out[0][enc.input_ids.shape[1] :]
-    text = tokenizer.decode(new_ids, skip_special_tokens=True)
-    result = check_python_sanity_output(text)
-    result["raw_output"] = text[:1000]
-    return result
+    failed = [c for c in checks if not c["passed"]]
+    first = failed[0] if failed else checks[0]
+    return {
+        "passed": len(failed) == 0,
+        "reason": first["reason"] if failed else "ok",
+        "code": first["code"],
+        "raw_output": first["raw_output"],
+        "checks": checks,
+    }
 
 
 def _encode_records_list(

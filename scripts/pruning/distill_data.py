@@ -324,6 +324,7 @@ def chunks(items: list, n: int):
         yield items[i : i + n]
 ```"""),
         ("distill2-py-12", sys_en, "How do you remove duplicates from a list while preserving order in Python?", r"""```python
+items = ["a", "b", "a", "c", "b"]
 unique = list(dict.fromkeys(items))
 ```"""),
         # JSON / YAML / HTTP (10)
@@ -353,6 +354,7 @@ test:
         ("distill2-json-08", sys_en, "Show how to pretty-print JSON with 2-space indent and sorted keys in Python.", r"""```python
 import json
 
+payload = {"ok": True, "name": "demo"}
 print(json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=False))
 ```"""),
         ("distill2-json-09", sys_en, "Write a curl command that POSTs a JSON file `payload.json` to `http://localhost:8080/run` with a JSON content type.", r"""```sh
@@ -563,7 +565,7 @@ def build_general_distillation_corpus() -> list[dict[str, Any]]:
         ("distill-ops-03", sys_en, "Explain in 2 sentences why assistant-only loss masking matters for multi-turn tool-use SFT.", "Assistant-only masking restricts cross-entropy gradients to model responses and tool calls rather than memorizing verbose system prompts or tool outputs. This focuses parameter updates on decision-making and formatting accuracy while reducing overfitting."),
         ("distill-ops-04", sys_en, "Write a Markdown summary block with a 2-column table comparing Latency (ms) and Throughput (tok/s) for Baseline vs Pruned.", "| Metric | Baseline | Pruned |\n| --- | ---: | ---: |\n| Prefill (tok/s) | 1804 | 2241 |\n| Decode (tok/s) | 85.8 | 101.8 |\n| Peak RSS (MiB) | 1803 | 1602 |"),
         ("distill-ops-05", sys_en, "Explain what `chmod -R a+rX` does on a Python virtual environment directory.", "`chmod -R a+rX` recursively grants read permission to all users on every file and directory, and execute/traverse permission on directories and already-executable binaries without accidentally marking regular `.py` files executable."),
-        ("distill-ops-06", sys_en, "Given `items = [{'k': 'b', 'v': 5}, {'k': 'a', 'v': 5}, {'k': 'c', 'v': 8}]`, how do you sort by `v` descending and `k` ascending in Python?", "```python\nsorted_items = sorted(items, key=lambda x: (-x['v'], x['k']))\n```"),
+        ("distill-ops-06", sys_en, "Given `items = [{'k': 'b', 'v': 5}, {'k': 'a', 'v': 5}, {'k': 'c', 'v': 8}]`, how do you sort by `v` descending and `k` ascending in Python?", "```python\nitems = [{'k': 'b', 'v': 5}, {'k': 'a', 'v': 5}, {'k': 'c', 'v': 8}]\nsorted_items = sorted(items, key=lambda x: (-x['v'], x['k']))\n```"),
         ("distill-ops-07", sys_en, "Why should validation sets use held-out task families rather than random splits of templated synthetic tasks?", "When synthetic tasks share fixed code templates, random splits place near-identical solutions in both train and validation, letting a memorizing model achieve near-zero validation NLL while failing completely on novel tasks."),
         ("distill-ops-08", sys_en, "Write a concise Python snippet to verify that an Excel workbook has exactly one visible sheet.", "```python\nfrom openpyxl import load_workbook\nwb = load_workbook('output/report.xlsx')\nassert len(wb.sheetnames) == 1 and wb.active.sheet_state == 'visible'\n```"),
         ("distill-ops-09", sys_en, "How do you prevent `subprocess.Popen` child processes from surviving a timeout in Python on POSIX?", "Pass `start_new_session=True` so the child leads its own process group, then on `subprocess.TimeoutExpired` call `os.killpg(proc.pid, signal.SIGKILL)` followed by `proc.wait()`."),
@@ -687,8 +689,36 @@ def extract_python_block(text: str) -> str:
     return (m.group(1) if m else text).strip()
 
 
+def find_undefined_names(code: str) -> list[str]:
+    """Conservatively find Name-loads never bound anywhere in the snippet (catches os/inputs/payload)."""
+    import builtins
+
+    try:
+        tree = ast.parse(code)
+    except SyntaxError:
+        return []
+    defined: set[str] = set(dir(builtins)) | {"__name__", "__file__"}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
+            defined.add(node.id)
+        elif isinstance(node, ast.arg):
+            defined.add(node.arg)
+        elif isinstance(node, ast.alias):
+            defined.add((node.asname or node.name).split(".")[0])
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            defined.add(node.name)
+        elif isinstance(node, ast.ExceptHandler) and node.name:
+            defined.add(node.name)
+    undefined: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load) and node.id not in defined:
+            if node.id not in undefined:
+                undefined.append(node.id)
+    return sorted(undefined)
+
+
 def check_python_sanity_output(generated_text: str) -> dict[str, Any]:
-    """Verify generated Python code parses cleanly via ast.parse and has no hallucinated imports."""
+    """Verify generated Python parses, has valid json import, and has no undefined names."""
     code = extract_python_block(generated_text)
     if not code:
         return {"passed": False, "reason": "empty_code", "code": code}
@@ -708,4 +738,7 @@ def check_python_sanity_output(generated_text: str) -> dict[str, Any]:
     )
     if not has_json_import:
         return {"passed": False, "reason": "missing_valid_json_import", "code": code}
+    undefined = find_undefined_names(code)
+    if undefined:
+        return {"passed": False, "reason": f"undefined_name:{undefined[0]}", "code": code}
     return {"passed": True, "reason": "ok", "code": code}

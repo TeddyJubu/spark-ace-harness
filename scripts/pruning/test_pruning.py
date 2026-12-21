@@ -897,6 +897,21 @@ def test_teacher_distillation_kl_loss_step_and_python_sanity():
     good_res = check_python_sanity_output(good_code)
     assert good_res["passed"] is True
 
+    # Undefined-name regression (Attempt 10 SFT code used os/inputs without defining/importing them).
+    undef = "```python\nimport json\nprint(os.getcwd())\nprint(inputs)\n```"
+    undef_res = check_python_sanity_output(undef)
+    assert undef_res["passed"] is False and undef_res["reason"].startswith("undefined_name:")
+    from scripts.pruning.distill_data import find_undefined_names
+
+    assert find_undefined_names("import json\nprint(json.dumps(payload))") == ["payload"]
+    # Every code block in the general corpus/probes must be free of undefined names.
+    from scripts.pruning.distill_data import build_held_out_general_probes, extract_python_block
+
+    for row in build_general_distillation_corpus() + build_held_out_general_probes():
+        for m in row["messages"]:
+            if m["role"] == "assistant" and "```python" in (m.get("content") or ""):
+                assert find_undefined_names(extract_python_block(m["content"])) == [], row["id"]
+
 
 def test_python_runtime_health_gate_and_docx_coverage():
     import sys

@@ -662,12 +662,17 @@ def run_pruning_pipeline(
     max_samples: int = 64,
     assistant_weight: float = 4.0,
     preserve_first_layer: bool = True,
-    dtype: str = "bfloat16",
+    dtype: str = "auto",
 ) -> dict[str, Any]:
     """End-to-end calibration, structured pruning, verification, and HF checkpoint save."""
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
     assert_synthetic_data_path(calibration_data)
+    if dtype == "auto":
+        if torch.cuda.is_available():
+            dtype = "bfloat16" if torch.cuda.is_bf16_supported() else "float16"
+        else:
+            dtype = "float32"
     torch_dtype = getattr(torch, dtype)
     log(f"Loading tokenizer & base model from {base_model_dir} (dtype={dtype})")
     tokenizer = AutoTokenizer.from_pretrained(base_model_dir, trust_remote_code=True)

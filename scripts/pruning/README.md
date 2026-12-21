@@ -146,3 +146,32 @@ modal run scripts/pruning/modal_prune.py \
   --lora-r 32 --lora-alpha 64 --lora-dropout 0.10 \
   --train-all-families --run-name ffn5632-l28-sft-real
 ```
+
+## Colab / T4 runner (`scripts/pruning/colab_runner.py`, commit after `f67a1a9`)
+
+Modal-free runner for the next attempt on Google Colab free T4 (or Kaggle T4). It bundles the synthetic
+data under `scripts/pruning/data/` and supports resume (`--skip-prune/--skip-recover/--skip-export`).
+Put `--work-dir` on a Google Drive mount so checkpoints (`pruned_hf/`, `adapter/`,
+`adapter_best_combined/`, `merged_hf/`, GGUF) survive a session cutoff.
+
+```sh
+# 0) optional dependency install (Colab already has torch):
+python scripts/pruning/colab_runner.py run --work-dir /content/drive/MyDrive/spark-pruning/ffn5632-sft-real \
+  --install-deps --precision-check-only --download-base --build-quantize
+
+# 1) short T4 fp16 precision check only (3 LoRA steps, finite loss/grads):
+python scripts/pruning/colab_runner.py run --work-dir /content/drive/MyDrive/spark-pruning/ffn5632-sft-real \
+  --mode sft --precision-check-only --download-base --build-quantize
+
+# 2) full run (same real-SFT recipe as Attempt 9):
+python scripts/pruning/colab_runner.py run --work-dir /content/drive/MyDrive/spark-pruning/ffn5632-sft-real \
+  --data-dir scripts/pruning/data \
+  --mode sft --target-intermediate-size 5632 \
+  --epochs 3.0 --lr 1.5e-4 --lora-r 32 --lora-alpha 64 --lora-dropout 0.10 \
+  --train-all-families --download-base --build-quantize --precision-check
+```
+
+T4 dtype fallback: `select_compute_dtype()` uses bf16 on Ampere+, fp16 on T4/V100, fp32 on CPU;
+`run_pruning_pipeline(dtype="auto")` follows the same rule. `llama-quantize` is built CPU-only
+(`-DGGML_CUDA=OFF`, target `llama-quantize`); the harness benchmark is separate (Mac free eval or a
+matched CUDA machine).

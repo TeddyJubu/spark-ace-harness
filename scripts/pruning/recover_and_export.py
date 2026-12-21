@@ -59,6 +59,13 @@ except ImportError:
     )
 
 
+def select_compute_dtype() -> torch.dtype:
+    """Pick bf16 on Ampere+, fp16 on T4/V100, fp32 on CPU."""
+    if torch.cuda.is_available():
+        return torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
+    return torch.float32
+
+
 def sha256_file(path: Path) -> str:
     h = hashlib.sha256()
     with path.open("rb") as f:
@@ -487,7 +494,7 @@ def recover_kl_distill(
     for row in general_distill_enc:
         distill_pool.append((row, 1.0))  # Pure KL on general corpus
 
-    compute_dtype = torch.bfloat16 if torch.cuda.is_available() and torch.cuda.is_bf16_supported() else torch.float32
+    compute_dtype = select_compute_dtype()
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
     log(f"Loading frozen teacher from {base_path} ({compute_dtype})")
@@ -801,7 +808,7 @@ def recover_lora(
         [{"input_ids": r["input_ids"], "labels": r["labels"]} for r in train_rows]
     )
 
-    compute_dtype = torch.bfloat16 if torch.cuda.is_available() and torch.cuda.is_bf16_supported() else torch.float16
+    compute_dtype = select_compute_dtype()
     load_kwargs: dict[str, Any] = {
         "torch_dtype": compute_dtype,
         "device_map": "auto" if torch.cuda.is_available() else "cpu",
@@ -1034,7 +1041,7 @@ def evaluate_non_overlapping_val_nll(
     val_probe_enc = _encode_records_list(split["general_val_probes"], tok, max_seq=4096)
 
     def score_ckpt(path: str | Path) -> dict[str, Any]:
-        dtype = torch.bfloat16 if torch.cuda.is_available() and torch.cuda.is_bf16_supported() else torch.float32
+        dtype = select_compute_dtype()
         model = AutoModelForCausalLM.from_pretrained(
             path,
             torch_dtype=dtype,
@@ -1100,7 +1107,7 @@ def evaluate_val_nll_comparison(
     val_rows = encode_sft_records(val_data, tok, max_seq=max_seq)
 
     def score_ckpt(path: str | Path) -> dict[str, Any]:
-        dtype = torch.bfloat16 if torch.cuda.is_available() and torch.cuda.is_bf16_supported() else torch.float32
+        dtype = select_compute_dtype()
         model = AutoModelForCausalLM.from_pretrained(
             path,
             torch_dtype=dtype,

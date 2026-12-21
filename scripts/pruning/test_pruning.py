@@ -935,6 +935,23 @@ def test_python_runtime_health_gate_and_docx_coverage():
     from scripts.pruning.build_real_sft import BUGGY_TRANSFORMS
 
     assert set(BUGGY_TRANSFORMS) == set(TRAIN_FAMILIES) | set(HELD_OUT_FAMILIES)
+
+    # Colab/T4 runner: no Modal import, fp16 fallback on CUDA without bf16, bundled data paths.
+    from scripts.pruning import colab_runner as cr
+    from scripts.pruning.recover_and_export import select_compute_dtype
+
+    cr_src = (Path(__file__).resolve().parent / "colab_runner.py").read_text(encoding="utf-8")
+    assert "import modal" not in cr_src and "from modal" not in cr_src
+    assert "precision_check" in cr_src and "select_compute_dtype" in cr_src
+    assert select_compute_dtype() == torch.float32  # CPU fallback in local tests
+    data_dir = Path(__file__).resolve().parent / "data"
+    assert (data_dir / "train_sft.jsonl").is_file() and (data_dir / "train_real_sft.jsonl").is_file()
+    resolved = cr.resolve_data_paths(data_dir, "sft")
+    assert resolved["train_recovery"].name == "train_real_sft.jsonl"
+    assert resolved["val_recovery"].name == "val_real_sft.jsonl"
+    parser = cr.build_parser()
+    parsed = parser.parse_args(["run", "--work-dir", "/tmp/x", "--mode", "sft", "--precision-check"])
+    assert parsed.mode == "sft" and parsed.precision_check is True
     # pip repair must use the venv's own python and pass --isolated --ignore-installed
     import subprocess as _subprocess
 

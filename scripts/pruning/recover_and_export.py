@@ -29,6 +29,7 @@ import torch.nn.functional as F
 
 try:
     from scripts.pruning.distill_data import (
+        build_held_out_general_probes,
         build_non_overlapping_split,
         check_python_sanity_output,
     )
@@ -45,6 +46,7 @@ try:
     )
 except ImportError:
     from distill_data import (  # type: ignore[no-redef]
+        build_held_out_general_probes,
         build_non_overlapping_split,
         check_python_sanity_output,
     )
@@ -803,6 +805,7 @@ def recover_lora(
     tok = AutoTokenizer.from_pretrained(pruned_path, trust_remote_code=True)
     train_rows = encode_sft_records(train_data, tok, max_seq=max_seq)
     val_rows = encode_sft_records(val_data, tok, max_seq=max_seq)
+    probe_rows = _encode_records_list(build_held_out_general_probes(), tok, max_seq=4096)
     if len(train_rows) < 16:
         raise ValueError(f"Too few usable training rows: {len(train_rows)}")
 
@@ -832,27 +835,65 @@ def recover_lora(
     model.enable_input_require_grads()
 
     val_history: list[dict[str, Any]] = []
-    best_state = {"val_nll": float("inf"), "epoch": 0.0}
+    best_state = {"val_nll": float("inf"), "general_nll": float("inf"), "combined_nll": float("inf"), "epoch": 0.0}
+    n_task_rows = max(1, len(val_rows))
+    n_probe_rows = max(1, len(probe_rows))
 
-    # Baseline epoch-0 val NLL before any LoRA update
-    pre_val = compute_assistant_nll(model, val_rows)
-    log(f"Epoch 0 (pre-recovery) val NLL = {pre_val['mean_nll']:.4f} (ppl={pre_val['perplexity']:.2f})")
-    val_history.append({"epoch": 0.0, "mean_nll": pre_val["mean_nll"], "perplexity": pre_val["perplexity"]})
+    def _eval_pair(m: Any) -> tuple[dict[str, Any], dict[str, Any], float]:
+        task_res = compute_assistant_nll(m, val_rows)
+        gen_res = compute_assistant_nll(m, probe_rows)
+        combined = round(
+            (n_task_rows * task_res["mean_nll"] + n_probe_rows * gen_res["mean_nll"])
+            / (n_task_rows + n_probe_rows),
+            6,
+        )
+        return task_res, gen_res, combined
+
+    # Baseline epoch-0 NLL before any LoRA update
+    pre_task, pre_gen, pre_combined = _eval_pair(model)
+    log(
+        f"Epoch 0 (pre-recovery) task val NLL = {pre_task['mean_nll']:.4f} "
+        f"general probe NLL = {pre_gen['mean_nll']:.4f} combined = {pre_combined:.4f}"
+    )
+    val_history.append(
+        {
+            "epoch": 0.0,
+            "mean_nll": pre_task["mean_nll"],
+            "perplexity": pre_task["perplexity"],
+            "general_nll": pre_gen["mean_nll"],
+            "combined_nll": pre_combined,
+        }
+    )
 
     class BestValNllCallback(TrainerCallback):
         def on_epoch_end(self, args, state, control, model=None, **kwargs):
             if model is None:
                 return
-            res = compute_assistant_nll(model, val_rows)
+            res, gen_res, combined = _eval_pair(model)
             ep = round(float(state.epoch or 0.0), 2)
-            log(f"Epoch {ep} val NLL = {res['mean_nll']:.4f} (ppl={res['perplexity']:.2f})")
-            val_history.append({"epoch": ep, "mean_nll": res["mean_nll"], "perplexity": res["perplexity"]})
-            if res["mean_nll"] < best_state["val_nll"]:
-                best_state["val_nll"] = res["mean_nll"]
-                best_state["epoch"] = ep
+            log(
+                f"Epoch {ep} task val NLL = {res['mean_nll']:.4f} (ppl={res['perplexity']:.2f}) "
+                f"general probe NLL = {gen_res['mean_nll']:.4f} combined = {combined:.4f}"
+            )
+            val_history.append(
+                {
+                    "epoch": ep,
+                    "mean_nll": res["mean_nll"],
+                    "perplexity": res["perplexity"],
+                    "general_nll": gen_res["mean_nll"],
+                    "combined_nll": combined,
+                }
+            )
+            if combined < best_state["combined_nll"]:
+                best_state.update(
+                    val_nll=res["mean_nll"],
+                    general_nll=gen_res["mean_nll"],
+                    combined_nll=combined,
+                    epoch=ep,
+                )
                 model.save_pretrained(adapter_path)
                 tok.save_pretrained(adapter_path)
-                log(f"Saved new best recovery adapter at epoch {ep} (val_nll={res['mean_nll']:.4f})")
+                log(f"Saved new best recovery adapter at epoch {ep} (combined_nll={combined:.4f})")
 
     sft_cfg = SFTConfig(
         output_dir=str(adapter_path / "_trainer_tmp"),
@@ -934,6 +975,7 @@ def recover_lora(
         "merged_dir": str(merged_path),
         "train_rows": len(train_rows),
         "val_rows": len(val_rows),
+        "general_probe_rows": len(probe_rows),
         "use_qlora": use_qlora,
         "epochs": epochs,
         "lr": lr,
@@ -946,6 +988,8 @@ def recover_lora(
         "train_seconds": train_sec,
         "best_epoch": best_state["epoch"],
         "best_val_nll": best_state["val_nll"],
+        "best_general_nll": best_state["general_nll"],
+        "best_combined_nll": best_state["combined_nll"],
         "val_history": val_history,
         "merged_smoke_check": smoke,
     }

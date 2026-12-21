@@ -217,6 +217,7 @@ def main() -> None:
     ap.add_argument("--out-dir", default=str(OUT_DIR))
     ap.add_argument("--py-bin-dir", required=True, help="Directory containing python3 with task deps (venv bin)")
     ap.add_argument("--capture", default=str(PILOT_ROOT / "pilot" / "capture_request.json"))
+    ap.add_argument("--include-general", action="store_true", help="Also write train_real_mixed_sft.jsonl with the 112 general rows")
     args = ap.parse_args()
 
     tasks_root = Path(args.tasks_root)
@@ -266,7 +267,20 @@ def main() -> None:
     (out_dir / "val_real_sft.jsonl").write_text(
         "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in val), encoding="utf-8"
     )
-    print(f"wrote {len(train)} train rows ({len(error_families)} error-fix) and {len(val)} val rows to {out_dir}")
+    msg = f"wrote {len(train)} train rows ({len(error_families)} error-fix) and {len(val)} val rows to {out_dir}"
+    if args.include_general:
+        repo_root = Path(__file__).resolve().parents[2]
+        if str(repo_root) not in sys.path:
+            sys.path.insert(0, str(repo_root))
+        from scripts.pruning.distill_data import build_general_distillation_corpus
+
+        general = build_general_distillation_corpus()
+        mixed = list(train) + general
+        (out_dir / "train_real_mixed_sft.jsonl").write_text(
+            "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in mixed), encoding="utf-8"
+        )
+        msg += f" + {len(general)} general rows -> train_real_mixed_sft.jsonl ({len(mixed)} rows)"
+    print(msg)
 
 
 if __name__ == "__main__":

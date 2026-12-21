@@ -165,14 +165,17 @@ python scripts/pruning/colab_runner.py run --work-dir /content/drive/MyDrive/spa
   --base-hf /content/base_hf --llama-dir /content/llama.cpp \
   --mode sft --precision-check-only --download-base --build-quantize
 
-# 2) full run (same real-SFT recipe as Attempt 9):
-python scripts/pruning/colab_runner.py run --work-dir /content/drive/MyDrive/spark-pruning/ffn5632-sft-real \
+# 2) full run (Attempt 10 recipe: 72 real-SFT task rows + 112 general rows, 2 epochs, lr 1e-4):
+python scripts/pruning/colab_runner.py run --work-dir /content/drive/MyDrive/spark-pruning/ffn5632-sft-mixed \
   --base-hf /content/base_hf --llama-dir /content/llama.cpp \
   --data-dir scripts/pruning/data \
   --mode sft --target-intermediate-size 5632 \
-  --epochs 3.0 --lr 1.5e-4 --lora-r 32 --lora-alpha 64 --lora-dropout 0.10 \
+  --epochs 2.0 --lr 1e-4 --lora-r 32 --lora-alpha 64 --lora-dropout 0.10 \
   --train-all-families --download-base --build-quantize --precision-check
 ```
+
+`train_real_mixed_sft.jsonl` (184 rows = 72 task + 112 general) is selected automatically for SFT when
+present; SFT checkpoint selection now uses combined task-val + general-probe NLL per epoch.
 
 T4 dtype fallback: `cuda_bf16_supported()` uses `is_bf16_supported(including_emulation=False)` so a T4
 (emulated bf16) picks fp16; Ampere+ picks bf16; CPU picks fp32. `run_pruning_pipeline(dtype="auto")`

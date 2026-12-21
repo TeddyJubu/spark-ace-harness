@@ -947,8 +947,12 @@ def test_python_runtime_health_gate_and_docx_coverage():
     data_dir = Path(__file__).resolve().parent / "data"
     assert (data_dir / "train_sft.jsonl").is_file() and (data_dir / "train_real_sft.jsonl").is_file()
     resolved = cr.resolve_data_paths(data_dir, "sft")
-    assert resolved["train_recovery"].name == "train_real_sft.jsonl"
+    assert resolved["train_recovery"].name == "train_real_mixed_sft.jsonl"
     assert resolved["val_recovery"].name == "val_real_sft.jsonl"
+    mixed_lines = [l for l in resolved["train_recovery"].read_text(encoding="utf-8").splitlines() if l.strip()]
+    assert len(mixed_lines) == 184
+    assert "build_held_out_general_probes" in (Path(__file__).resolve().parent / "recover_and_export.py").read_text(encoding="utf-8")
+    assert "best_combined_nll" in (Path(__file__).resolve().parent / "recover_and_export.py").read_text(encoding="utf-8")
     parser = cr.build_parser()
     parsed = parser.parse_args(["run", "--work-dir", "/tmp/x", "--mode", "sft", "--precision-check"])
     assert parsed.mode == "sft" and parsed.precision_check is True

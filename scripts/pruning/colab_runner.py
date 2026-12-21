@@ -196,12 +196,14 @@ def precision_check(base_hf: Path, train_data: Path) -> dict[str, Any]:
 def resolve_data_paths(data_dir: Path, mode: str) -> dict[str, Path]:
     train_sft = data_dir / "train_sft.jsonl"
     val_sft = data_dir / "val_sft.jsonl"
+    train_mixed = data_dir / "train_real_mixed_sft.jsonl"
     train_real = data_dir / "train_real_sft.jsonl"
     val_real = data_dir / "val_real_sft.jsonl"
     if not train_sft.is_file() or not val_sft.is_file():
         raise FileNotFoundError(f"Missing train_sft.jsonl / val_sft.jsonl in {data_dir}")
-    if mode == "sft" and train_real.is_file() and val_real.is_file():
-        return {"train_sft": train_sft, "val_sft": val_sft, "train_recovery": train_real, "val_recovery": val_real}
+    if mode == "sft" and val_real.is_file():
+        train_pick = train_mixed if train_mixed.is_file() else (train_real if train_real.is_file() else train_sft)
+        return {"train_sft": train_sft, "val_sft": val_sft, "train_recovery": train_pick, "val_recovery": val_real}
     return {"train_sft": train_sft, "val_sft": val_sft, "train_recovery": train_sft, "val_recovery": val_sft}
 
 

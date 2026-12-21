@@ -972,6 +972,11 @@ def test_python_runtime_health_gate_and_docx_coverage():
     parser = cr.build_parser()
     parsed = parser.parse_args(["run", "--work-dir", "/tmp/x", "--mode", "sft", "--precision-check"])
     assert parsed.mode == "sft" and parsed.precision_check is True
+    # Mac admin benchmark: 12 new variants covering the 4 held-out families.
+    from scripts.pruning import bench_mac_admin as bma
+    assert len(bma.BENCH_SPECS) == 12
+    assert {f for f, _ in bma.BENCH_SPECS} >= bma.HELD_OUT_FAMILIES
+    assert bma._semantic_equal.__name__ == "_semantic_equal"
     # Fixes from T4 check: precision-check-only implies check, T4 bf16 emulation rejected,
     # base/llama paths default outside Drive work-dir, data contains no personal username.
     assert "if args.precision_check_only:\n            args.precision_check = True" in cr_src

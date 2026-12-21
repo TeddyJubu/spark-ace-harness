@@ -213,3 +213,20 @@ python scripts/pruning/colab_runner.py run \
   --epochs 2.0 --lr 1e-4 --lora-r 32 --lora-alpha 64 --lora-dropout 0.10 \
   --train-all-families --download-base --build-quantize --precision-check
 ```
+
+## Attempt 11 Results (ffn5632-mac-admin, Colab T4 `$0`)
+
+Trained on rebuilt 84-row Mac admin dataset + 112 general rows (196 total), 2 epochs lr 1e-4, fp16 T4.
+
+- Precision check passed (torch.float16, finite losses/grads).
+- SFT history (task-val / general / combined): epoch0 1.2625/1.2773/1.2657; epoch1 0.1493/0.9099/0.3123; epoch2 0.1217/0.9343/0.2959 (best, exported).
+- Mac admin val NLL: all 44 rows 1.2818 -> 0.1223; 16 trained families 1.2532 -> 0.0435; 4 held-out families 1.3658 -> 0.3531 (plist_audit 0.2688, broken_symlink_audit 0.3182, log_rotation 0.3529, archive_by_month 0.4423).
+- Office task-val/general: base 1.1549/1.1820 -> recovered 1.0570/0.9325 (guard 1.3297 PASSED); general better than base on 10/12 probes.
+- Python sanity: both prompts pass (base passes both; pre-recovery fails prompt 2).
+- GGUF 1,000,799,104 B (-9.63% under gate), 0 alignment fallbacks, SHA-256 `a18c71cb3bc092bc8c5b414fc782394d9c6f7f0914073dfac1ff3bea49213ceb`.
+
+### Mac admin benchmark (`scripts/pruning/bench_mac_admin.py`)
+
+Runs the real SparkACEHarness engine on 12 new Mac admin variants (4 held-out families x 2 + 4 trained
+families x 1), checks output files semantically against reference solutions, and compares base,
+Attempt 10 and Attempt 11 on the same Mac.

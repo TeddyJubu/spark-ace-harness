@@ -1,0 +1,34 @@
+{
+  "train_rows": 84,
+  "val_rows": 44,
+  "distinct_train_prompts": 84,
+  "distinct_train_assistant_sets": 84,
+  "distinct_val_prompts": 44,
+  "per_family_train_variants": {
+    "archive_old_files": 5,
+    "bulk_rename": 5,
+    "csv_cleanup": 5,
+    "disk_usage_report": 5,
+    "find_duplicates": 5,
+    "folder_inventory": 5,
+    "hidden_files_audit": 5,
+    "json_merge": 5,
+    "large_files_report": 5,
+    "organize_downloads": 5,
+    "permissions_audit": 5,
+    "recent_files_report": 5,
+    "remove_empty_dirs": 5,
+    "search_content": 5,
+    "system_info_report": 5,
+    "zip_backup": 5
+  },
+  "held_out_families": [
+    "archive_by_month",
+    "broken_symlink_audit",
+    "log_rotation",
+    "plist_audit"
+  ],
+  "train_val_prompt_overlap": 0,
+  "train_val_assistant_overlap": 0,
+  "error_fix_rows": 4
+}

@@ -185,15 +185,21 @@ Keep the base model and llama.cpp outside the Drive work-dir (defaults `/content
 
 ## MacBook file-management / file-system / admin synthetic SFT data (`build_mac_admin_sft.py`)
 
-20 synthetic Mac admin families (4 train variants + 2 val variants each, real bash outputs captured
-locally; 4 error-fix rows): organize_downloads, find_duplicates, large_files_report,
+20 synthetic Mac admin families with genuinely distinct variants (prompt wording, folder/file names,
+contents, thresholds, dates, output names, commands and real tool outputs all vary; final messages
+report actual findings): 16 trained families get 5 train variants each (80 rows) + 4 error-fix rows
+= 84 train rows; validation has 44 rows = 2 unseen variants of each trained family (32) + 3 variants
+each of 4 whole held-out families (plist_audit, log_rotation, broken_symlink_audit,
+archive_by_month). Zero train/val prompt overlap and zero assistant-message overlap; 84/84 distinct
+train assistant sets; neutral `<cwd>/workspace/project</cwd>` in the system prompt.
+The other 16 families: organize_downloads, find_duplicates, large_files_report,
 recent_files_report, bulk_rename, folder_inventory, disk_usage_report, search_content,
 archive_old_files, remove_empty_dirs, zip_backup, permissions_audit, hidden_files_audit,
-csv_cleanup, json_merge, system_info_report (read-only sw_vers/uname/sysctl/df),
-plist_audit, log_rotation, broken_symlink_audit, archive_by_month.
+csv_cleanup, json_merge, system_info_report (read-only sw_vers/uname/sysctl/df).
 
 Bundled in `scripts/pruning/data/`: `train_mac_admin_sft.jsonl` (84 rows), `val_mac_admin_sft.jsonl`
-(40 rows), `train_mac_admin_mixed_sft.jsonl` (280 rows = mac-admin twice + 112 general rows).
+(44 rows), `train_mac_admin_mixed_sft.jsonl` (196 rows = 84 mac-admin + 112 general rows, no doubling),
+`mac_admin_data_report.json`.
 
 ```sh
 # Colab T4 run on the Mac-admin mixed data (after Attempt 10 session is free):

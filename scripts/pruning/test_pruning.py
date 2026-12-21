@@ -10,6 +10,7 @@ from __future__ import annotations
 import ast
 import json
 import math
+from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import SimpleNamespace
@@ -971,16 +972,42 @@ def test_python_runtime_health_gate_and_docx_coverage():
         assert "teddyburtonburger" not in text
     assert "/home/user" in (data_dir / "train_real_sft.jsonl").read_text(encoding="utf-8")
 
-    # Mac admin synthetic SFT data: 20 families, 84 train (4 error-fix), 40 val, 280 mixed rows.
+    # Mac admin synthetic SFT data: 20 families (4 held out), 84 train (4 error-fix), 44 val, 196 mixed.
     mac_train = data_dir / "train_mac_admin_sft.jsonl"
     mac_val = data_dir / "val_mac_admin_sft.jsonl"
     mac_mixed = data_dir / "train_mac_admin_mixed_sft.jsonl"
     assert mac_train.is_file() and mac_val.is_file() and mac_mixed.is_file()
     rows = [json.loads(l) for l in mac_train.read_text(encoding="utf-8").splitlines() if l.strip()]
-    assert len(rows) == 84 and len({r["family"] for r in rows}) == 20
+    vrows = [json.loads(l) for l in mac_val.read_text(encoding="utf-8").splitlines() if l.strip()]
+    assert len(rows) == 84 and len({r["family"] for r in rows}) == 16
     assert sum(r["id"].endswith("-errorfix") for r in rows) == 4
-    assert len([l for l in mac_val.read_text(encoding="utf-8").splitlines() if l.strip()]) == 40
-    assert len([l for l in mac_mixed.read_text(encoding="utf-8").splitlines() if l.strip()]) == 280
+    assert len(vrows) == 44
+    assert len([l for l in mac_mixed.read_text(encoding="utf-8").splitlines() if l.strip()]) == 196
+
+    def _asig(rec):
+        return "\n".join(
+            json.dumps(
+                {"content": m.get("content") or "", "tool_calls": m.get("tool_calls") or [], "reasoning": m.get("reasoning_content") or ""},
+                sort_keys=True,
+                ensure_ascii=False,
+            )
+            for m in rec["messages"]
+            if m.get("role") == "assistant"
+        )
+
+    train_prompts = {r["prompt"] for r in rows}
+    val_prompts = {r["prompt"] for r in vrows}
+    assert len(train_prompts) == 84 and len(val_prompts) == 44
+    assert train_prompts.isdisjoint(val_prompts)
+    assert {_asig(r) for r in rows}.isdisjoint({_asig(r) for r in vrows})
+    assert len({_asig(r) for r in rows}) == 84
+    per_fam = Counter(r["family"] for r in rows if not r["id"].endswith("-errorfix"))
+    assert min(per_fam.values()) >= 5
+    held_out = {r["family"] for r in vrows} - {r["family"] for r in rows}
+    assert held_out == {"plist_audit", "log_rotation", "broken_symlink_audit", "archive_by_month"}
+    assert len({r["messages"][-1]["content"] for r in rows}) >= 80
+    assert all("/private/var/folders" not in m["content"] for r in rows for m in r["messages"] if m["role"] == "system")
+    assert "teddyburtonburger" not in mac_train.read_text(encoding="utf-8") + mac_val.read_text(encoding="utf-8")
     for r in rows[:5]:
         assert any(m.get("tool_calls") for m in r["messages"])
     override = cr.resolve_data_paths(data_dir, "sft", train_data=str(mac_mixed), val_data=str(mac_val))

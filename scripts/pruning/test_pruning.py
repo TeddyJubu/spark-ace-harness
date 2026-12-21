@@ -1023,6 +1023,13 @@ def test_python_runtime_health_gate_and_docx_coverage():
     assert len({r["messages"][-1]["content"] for r in rows}) >= 80
     assert all("/private/var/folders" not in m["content"] for r in rows for m in r["messages"] if m["role"] == "system")
     assert "teddyburtonburger" not in mac_train.read_text(encoding="utf-8") + mac_val.read_text(encoding="utf-8")
+    # Mixed files must carry the fixed general rows (undefined names removed), not stale copies.
+    for name in ("train_mac_admin_mixed_sft.jsonl", "train_real_mixed_sft.jsonl"):
+        mixed_rows = [json.loads(l) for l in (data_dir / name).read_text(encoding="utf-8").splitlines() if l.strip()]
+        by_id = {r["id"]: r for r in mixed_rows}
+        assert 'items = ["a", "b"' in by_id["distill2-py-12"]["messages"][2]["content"]
+        assert 'payload = {"ok": True' in by_id["distill2-json-08"]["messages"][2]["content"]
+        assert "items = [{'k': 'b'" in by_id["distill-ops-06"]["messages"][2]["content"]
     for r in rows[:5]:
         assert any(m.get("tool_calls") for m in r["messages"])
     override = cr.resolve_data_paths(data_dir, "sft", train_data=str(mac_mixed), val_data=str(mac_val))

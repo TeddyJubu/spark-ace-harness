@@ -283,9 +283,11 @@ export class SparkACEHarness {
           resources,
           waitForInteraction: id => this.#wait(run, id),
           onPhase: phase => emit({ type: 'run.phase', phase }),
-          onModelTurn: () => {
+          onModelTurn: ({ stopReason } = {}) => {
             usage.steps += 1
-            checkLimits()
+            // A final `stop` answer completes the run on this turn, so reaching the cap with it is
+            // success. Any other stop reason (toolUse/length) expects another model turn and trips.
+            if (stopReason !== 'stop') checkLimits()
           },
           attachSteering: steer => { run.steer = steer },
         })

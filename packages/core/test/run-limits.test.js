@@ -135,6 +135,74 @@ test('a multi-turn tool loop trips the step limit even when the provider emits n
   assert.match(finished.error, /步数/)
 })
 
+test('a normal final answer on the last allowed step succeeds instead of tripping the step limit', async t => {
+  let requests = 0
+  const modelServer = await startServer((req, res) => {
+    req.resume()
+    req.on('end', () => {
+      requests++
+      sendSse(res, [
+        {
+          id: 'chatcmpl-1', object: 'chat.completion.chunk', created: 1, model: 'mock',
+          choices: [{ index: 0, delta: { role: 'assistant', content: 'done' }, finish_reason: null }],
+        },
+        {
+          id: 'chatcmpl-1', object: 'chat.completion.chunk', created: 1, model: 'mock',
+          choices: [{ index: 0, delta: {}, finish_reason: 'stop' }],
+          usage: { prompt_tokens: 40, completion_tokens: 5, total_tokens: 45 },
+        },
+      ])
+    })
+  })
+  t.after(() => modelServer.close())
+  const engine = await preparedEngine(t, modelServer)
+  t.after(() => engine.close().catch(() => {}))
+  const workspace = path.join(await tempDir(t), 'ws')
+  await fs.mkdir(workspace, { recursive: true })
+  const conversation = await engine.createConversation({ workspace })
+  const events = []
+  for await (const event of engine.send({ conversationId: conversation.id, text: 'answer once', limits: { steps: 1 } })) events.push(event)
+  assert.equal(requests, 1)
+  const finished = events.find(event => event.type === 'run.finished')
+  assert.equal(finished?.error, undefined, 'a final stop on the last allowed step must complete successfully')
+  assert.equal(finished?.code, undefined)
+})
+
+test('a tool call on the last allowed step trips the step limit because another turn is required', async t => {
+  let requests = 0
+  const modelServer = await startServer((req, res) => {
+    req.resume()
+    req.on('end', () => {
+      const turn = ++requests
+      sendSse(res, [
+        {
+          id: `chatcmpl-${turn}`, object: 'chat.completion.chunk', created: 1, model: 'mock',
+          choices: [{ index: 0, delta: { role: 'assistant', tool_calls: [{ index: 0, id: `call_${turn}`, type: 'function', function: { name: 'ls', arguments: '{}' } }] }, finish_reason: null }],
+        },
+        {
+          id: `chatcmpl-${turn}`, object: 'chat.completion.chunk', created: 1, model: 'mock',
+          choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }],
+        },
+      ])
+    })
+  })
+  t.after(() => modelServer.close())
+  const engine = await preparedEngine(t, modelServer)
+  t.after(() => engine.close().catch(() => {}))
+  const workspace = path.join(await tempDir(t), 'ws')
+  await fs.mkdir(workspace, { recursive: true })
+  const conversation = await engine.createConversation({ workspace })
+  const events = []
+  for await (const event of engine.send({ conversationId: conversation.id, text: 'keep listing workspace', limits: { steps: 1 } })) events.push(event)
+  assert.equal(requests, 1, 'the run must not make a second model request after a tool call on the last allowed step')
+  const finished = events.find(event => event.type === 'run.finished')
+  assert.ok(finished?.error, 'a tool loop that needs another model turn must finish with an error')
+  assert.equal(finished.code, 'HARNESS_RUN_LIMIT')
+  assert.equal(finished.limit, 'steps')
+  assert.notEqual(finished.stopped, true, 'a step-capped run is a failure, not a user stop')
+  assert.match(finished.error, /步数/)
+})
+
 test('completed model turns are not double-counted when the provider also reports usage', async t => {
   let requests = 0
   const modelServer = await startServer((req, res) => {

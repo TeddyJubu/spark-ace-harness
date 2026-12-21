@@ -127,3 +127,22 @@ modal run scripts/pruning/modal_prune.py \
   --recovery-mode kl_distill --epochs 2.0 --lora-r 64 --lora-alpha 128 \
   --train-all-families --run-name ffn5632-l28-kl-allfam
 ```
+
+## Attempt 8 Results (ffn5632-l28-sft-allfam, `$0.6895`; total `~$6.25` of `$9.00` cap)
+
+- SFT recovery (Attempt-3 recipe: epochs 3.0, lr 1.5e-4, r=32/alpha=64/dropout 0.10) on all 64 train_sft rows: task-val NLL `1.2354 -> 0.0047` (memorized), general-probe NLL `1.2753 -> 1.5146` (guard `<=1.3297` missed).
+- Fixed 8-task CUDA benchmark: base `1/8` (ledger), pruned `0/8`, 16 cancels; 5 pruned tasks finished in 2 steps with "output inventory" (no output files). GGUF `1,000,799,104` B, sha `0119312d...`.
+- Root causes found free on the Mac:
+  1. `inject_generation_tags` started the assistant mask after `</think>`, so SFT never trained the reasoning channel or the closing `</think>`. The SFT model emitted `<tool_call>bash...` inside its thinking channel (no structured tool call, repeated until gateway truncation), so no tool ran. Fixed with `include_reasoning=True` in `encode_sft_records` (mask starts right after `<|Bot|>`).
+  2. `train_sft.jsonl` hardcoded tool result `"ok"` and had no output verification or error/fix turns. New `scripts/pruning/build_real_sft.py` runs the expert scripts through real bash in the task workspace and records real stdout/stderr, a verification tool call listing `output/`, and one error-and-fix trajectory per family (72 train rows + 16 val rows written to `/var/tmp/spark-rl-iteration1/pilot/expert/{train,val}_real_sft.jsonl`).
+  3. Verified all 8 expert scripts pass the checker for the -08 tasks (8/8 pass).
+
+### Attempt 9 command (real-SFT data + reasoning-in-mask, commit after `6976d7b`)
+
+```sh
+modal run scripts/pruning/modal_prune.py \
+  --target-intermediate-size 5632 --drop-swa-layers 0 --method wanda \
+  --recovery-mode sft --epochs 3.0 --lr 1.5e-4 \
+  --lora-r 32 --lora-alpha 64 --lora-dropout 0.10 \
+  --train-all-families --run-name ffn5632-l28-sft-real
+```

@@ -40,6 +40,7 @@ from scripts.pruning.prune_spark import (
     NEW_BNB_CAST,
     OLD_BNB_CAST,
     Q4_K_ALIGNMENT,
+    SPARK_ASSISTANT_START,
     SPARK_GENERATION_HEAD,
     SPARK_GENERATION_TAIL,
     apply_ffn_pruning,
@@ -456,12 +457,16 @@ def test_config_serialization_and_gguf_contract(tmp_path: Path):
 
 
 def test_assistant_mask_template_and_officebench_guard():
-    mock_tpl = f"prefix\n{SPARK_GENERATION_HEAD}body\n{SPARK_GENERATION_TAIL}\nsuffix"
+    mock_tpl = f"prefix\n{SPARK_ASSISTANT_START}{SPARK_GENERATION_HEAD}body\n{SPARK_GENERATION_TAIL}\nsuffix"
     tagged = inject_generation_tags(mock_tpl)
     assert "{%- generation %}" in tagged
     assert "{%- endgeneration %}" in tagged
     # Idempotent
     assert inject_generation_tags(tagged) == tagged
+    # include_reasoning=True starts the mask right after <|Bot|> (before <think>/reasoning).
+    tagged_full = inject_generation_tags(mock_tpl, include_reasoning=True)
+    assert tagged_full.index("{%- generation %}") < tagged_full.index("</think>")
+    assert inject_generation_tags(tagged_full, include_reasoning=True) == tagged_full
 
     assert_synthetic_data_path("/var/tmp/spark-rl-iteration1/pilot/expert/train_sft.jsonl")
     with pytest.raises(ValueError, match="officebench"):
@@ -924,6 +929,12 @@ def test_python_runtime_health_gate_and_docx_coverage():
     re_src = (Path(__file__).resolve().parent / "recover_and_export.py").read_text(encoding="utf-8")
     assert '"--loop-a-dir"' in re_src
     assert "timeout=180" in es_src
+
+    # Real-SFT data path: modal SFT prefers train_real_sft.jsonl; builder covers all 8 families.
+    assert "train_real_sft.jsonl" in modal_src and "val_real_sft.jsonl" in modal_src
+    from scripts.pruning.build_real_sft import BUGGY_TRANSFORMS
+
+    assert set(BUGGY_TRANSFORMS) == set(TRAIN_FAMILIES) | set(HELD_OUT_FAMILIES)
     # pip repair must use the venv's own python and pass --isolated --ignore-installed
     import subprocess as _subprocess
 

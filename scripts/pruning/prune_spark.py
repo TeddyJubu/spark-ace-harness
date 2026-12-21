@@ -37,6 +37,7 @@ DEFAULT_TARGET_INTERMEDIATE_SIZE = 4608  # 18 * 256 (-30.8% FFN width from 6656)
 DEFAULT_DROP_SWA_LAYERS = 0
 
 SPARK_GENERATION_HEAD = "            {{- '</think>' }}\n        {%- endif %}\n"
+SPARK_ASSISTANT_START = "        {{- '<｜start▁of▁sentence｜><|Bot|>'}}\n"
 SPARK_GENERATION_TAIL = '        {{- \'<｜end▁of▁sentence｜>\' }}\n    {%- elif message.role == "tool" %}'
 
 OLD_BNB_CAST = "hidden_states = hidden_states.to(self.mlp.gate_proj.weight.dtype)"
@@ -97,19 +98,25 @@ def assert_synthetic_data_path(data_path: str | Path) -> None:
             )
 
 
-def inject_generation_tags(chat_template: str) -> str:
-    """Inject Jinja {% generation %} tags into Spark-X2.6 chat template for assistant-only masking."""
+def inject_generation_tags(chat_template: str, *, include_reasoning: bool = False) -> str:
+    """Inject Jinja {% generation %} tags into Spark-X2.6 chat template for assistant-only masking.
+
+    With include_reasoning=True the mask starts right after `<|Bot|>` so the assistant's
+    reasoning_content and closing `</think>` are trained too (fixes SFT models emitting tool_call
+    markup inside the thinking channel without closing it).
+    """
     if "{%- generation %}" in chat_template and "{%- endgeneration %}" in chat_template:
         return chat_template
-    if chat_template.count(SPARK_GENERATION_HEAD) != 1 or chat_template.count(SPARK_GENERATION_TAIL) != 1:
+    head = SPARK_ASSISTANT_START if include_reasoning else SPARK_GENERATION_HEAD
+    if chat_template.count(head) != 1 or chat_template.count(SPARK_GENERATION_TAIL) != 1:
         raise ValueError(
             "Unexpected Spark chat_template format: "
-            f"head_count={chat_template.count(SPARK_GENERATION_HEAD)}, "
+            f"head_count={chat_template.count(head)}, "
             f"tail_count={chat_template.count(SPARK_GENERATION_TAIL)}"
         )
     return chat_template.replace(
-        SPARK_GENERATION_HEAD,
-        SPARK_GENERATION_HEAD + "        {%- generation %}\n",
+        head,
+        head + "        {%- generation %}\n",
     ).replace(
         SPARK_GENERATION_TAIL,
         "        {{- '<｜end▁of▁sentence｜>' }}\n"

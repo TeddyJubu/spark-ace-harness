@@ -139,7 +139,7 @@ def encode_sft_records(
         for line in Path(data_path).read_text(encoding="utf-8").splitlines()
         if line.strip()
     ]
-    template = inject_generation_tags(tokenizer.chat_template)
+    template = inject_generation_tags(tokenizer.chat_template, include_reasoning=True)
     encoded: list[dict[str, Any]] = []
     skipped = 0
     for rec in records:

@@ -519,10 +519,15 @@ def run_deep_pruning(
                 train_all_families=train_all_families,
             )
         elif recovery_mode == "sft":
+            sft_train = Path("/pilot/pilot/expert/train_real_sft.jsonl")
+            sft_val = Path("/pilot/pilot/expert/val_real_sft.jsonl")
+            train_for_sft = sft_train if sft_train.is_file() else train_sft
+            val_for_sft = sft_val if sft_val.is_file() else val_sft
+            report["sft_data"] = {"train": str(train_for_sft), "val": str(val_for_sft)}
             report["recovery"] = recover_lora(
                 pruned_dir=pruned_hf,
-                train_data=train_sft,
-                val_data=val_sft,
+                train_data=train_for_sft,
+                val_data=val_for_sft,
                 adapter_dir=adapter_dir,
                 merged_dir=merged_hf,
                 epochs=epochs,

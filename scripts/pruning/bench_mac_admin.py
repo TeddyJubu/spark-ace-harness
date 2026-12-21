@@ -134,18 +134,20 @@ def run_task(spec: dict[str, Any], policy: str, *, bridge_path: Path, wall_ms: i
                 ["node", str(bridge_path), str(ws), spec["prompt"], str(record)],
                 cwd=ws,
                 env=env,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
                 start_new_session=True,
             )
             try:
-                code = proc.wait(timeout=timeout)
+                out, err = proc.communicate(timeout=timeout)
             except subprocess.TimeoutExpired:
                 proc.kill()
                 proc.wait()
                 raise
+            code = proc.returncode
             if code != 0:
-                raise RuntimeError(f"bridge exit {code}")
+                raise RuntimeError(f"bridge exit {code}: {(err or out or '')[-600:]}")
             raw = json.loads(record.read_text(encoding="utf-8"))
         except subprocess.TimeoutExpired:
             raw = {"status": "timeout", "error": None}

@@ -114,7 +114,7 @@ def run_task(spec: dict[str, Any], policy: str, *, bridge_path: Path, wall_ms: i
     with tempfile.TemporaryDirectory(prefix="mac-bench-") as td:
         root = Path(td)
         ws = root / "work"
-        shutil.copytree(spec["inputs_dir"], ws / "inputs")
+        shutil.copytree(spec["inputs_dir"], ws / "inputs", symlinks=True)
         (ws / "output").mkdir(parents=True)
         before = _inputs_hashes(ws)
         record = root / "trace.json"

@@ -977,6 +977,9 @@ def test_python_runtime_health_gate_and_docx_coverage():
     assert len(bma.BENCH_SPECS) == 12
     assert {f for f, _ in bma.BENCH_SPECS} >= bma.HELD_OUT_FAMILIES
     assert bma._semantic_equal.__name__ == "_semantic_equal"
+    from scripts.pruning import colab_bench as cb
+    assert "build-t4" in Path("scripts/pruning/colab_bench.py").read_text()
+    assert "--wall-ms" in Path("scripts/pruning/colab_bench.py").read_text()
     # Fixes from T4 check: precision-check-only implies check, T4 bf16 emulation rejected,
     # base/llama paths default outside Drive work-dir, data contains no personal username.
     assert "if args.precision_check_only:\n            args.precision_check = True" in cr_src

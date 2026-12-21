@@ -230,3 +230,18 @@ Trained on rebuilt 84-row Mac admin dataset + 112 general rows (196 total), 2 ep
 Runs the real SparkACEHarness engine on 12 new Mac admin variants (4 held-out families x 2 + 4 trained
 families x 1), checks output files semantically against reference solutions, and compares base,
 Attempt 10 and Attempt 11 on the same Mac.
+
+### Colab CUDA benchmark (240s limits, same machine for base/attempt10/attempt11)
+
+```sh
+python scripts/pruning/colab_bench.py run \
+  --work-dir /content/work/mac-bench \
+  --model attempt10=/content/work/attempt10-Q4_K_M.gguf \
+  --model attempt11=/content/work/attempt11-Q4_K_M.gguf \
+  --download-base --build-server --build-quantize --setup-repo \
+  --limit 12 --wall-ms 240000 --max-steps 35 --timeout 270
+```
+
+It builds a T4 CUDA `llama-server` (`sm_75`), clones/sets up the harness repo + venv, exports
+base-Q4_K_M.gguf from base_hf if missing (added automatically), and runs
+`bench_mac_admin.py` per model, writing `mac_bench_report.json`.

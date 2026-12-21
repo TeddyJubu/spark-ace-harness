@@ -594,8 +594,14 @@ def build_non_overlapping_split(
     *,
     train_families: Sequence[str] = TRAIN_FAMILIES,
     held_out_families: Sequence[str] = HELD_OUT_FAMILIES,
+    train_all_families: bool = False,
 ) -> dict[str, Any]:
-    """Build a strictly non-overlapping train/val split + general probes and assert zero leakage."""
+    """Build a strictly non-overlapping train/val split + general probes and assert zero leakage.
+
+    With train_all_families=True, all 8 synthetic task families from train_sft are used for
+    training (deployment mode); the leakage report is computed but non-strict because val task
+    rows share solution templates with training. General probes remain strictly held out.
+    """
     assert_synthetic_data_path(train_sft_path)
     assert_synthetic_data_path(val_sft_path)
 
@@ -610,6 +616,42 @@ def build_non_overlapping_split(
         if line.strip()
     ]
 
+    general_distill_rows = build_general_distillation_corpus()
+    general_val_probes = build_held_out_general_probes()
+
+    if train_all_families:
+        train_task_rows = list(raw_train)
+        val_task_rows = list(raw_val)
+        all_train = train_task_rows + general_distill_rows
+        all_val = val_task_rows + general_val_probes
+        leakage = check_train_val_leakage(
+            all_train,
+            all_val,
+            max_allowed_similarity=1.0,
+            near_dup_threshold=1.01,
+            require_disjoint_families=False,
+            strict=False,
+        )
+        leakage["train_all_families"] = True
+        leakage["task_val_shares_training_templates"] = True
+        probe_rep = check_train_val_leakage(
+            general_distill_rows,
+            general_val_probes,
+            max_allowed_similarity=0.75,
+            near_dup_threshold=0.85,
+            require_disjoint_families=True,
+            strict=True,
+        )
+        leakage["general_probe_strict_passed"] = probe_rep["passed"]
+        return {
+            "train_task_rows": train_task_rows,
+            "general_distill_rows": general_distill_rows,
+            "val_task_rows": val_task_rows,
+            "general_val_probes": general_val_probes,
+            "leakage_report": leakage,
+            "train_all_families": True,
+        }
+
     train_fam_set = set(train_families)
     val_fam_set = set(held_out_families)
     if train_fam_set & val_fam_set:
@@ -617,8 +659,6 @@ def build_non_overlapping_split(
 
     train_task_rows = [r for r in raw_train if r.get("family") in train_fam_set]
     val_task_rows = [r for r in raw_val if r.get("family") in val_fam_set]
-    general_distill_rows = build_general_distillation_corpus()
-    general_val_probes = build_held_out_general_probes()
 
     all_train = train_task_rows + general_distill_rows
     all_val = val_task_rows + general_val_probes
@@ -637,6 +677,7 @@ def build_non_overlapping_split(
         "val_task_rows": val_task_rows,
         "general_val_probes": general_val_probes,
         "leakage_report": leakage,
+        "train_all_families": False,
     }
 
 

@@ -447,6 +447,7 @@ def run_deep_pruning(
     temperature: float = 2.0,
     alpha_kl_task: float = 0.85,
     max_general_nll_regression: float = 0.15,
+    train_all_families: bool = False,
     use_qlora: bool = False,
     eval_limit: int = 8,
     skip_harness_eval: bool = False,
@@ -515,6 +516,7 @@ def run_deep_pruning(
                 temperature=temperature,
                 alpha_kl_task=alpha_kl_task,
                 max_general_nll_regression=max_general_nll_regression,
+                train_all_families=train_all_families,
             )
         elif recovery_mode == "sft":
             report["recovery"] = recover_lora(
@@ -571,6 +573,7 @@ def run_deep_pruning(
             out_json=run_dir / "val_nll.json",
             pruned_hf=pruned_hf,
             merged_hf=merged_hf,
+            train_all_families=train_all_families,
         )
         vol.commit()
 
@@ -704,6 +707,7 @@ def main(
     temperature: float = 2.0,
     alpha_kl_task: float = 0.85,
     max_general_nll_regression: float = 0.15,
+    train_all_families: bool = False,
     use_qlora: bool = False,
     eval_limit: int = 8,
     skip_harness_eval: bool = False,
@@ -730,6 +734,7 @@ def main(
         temperature=temperature,
         alpha_kl_task=alpha_kl_task,
         max_general_nll_regression=max_general_nll_regression,
+        train_all_families=train_all_families,
         use_qlora=use_qlora,
         eval_limit=eval_limit,
         skip_harness_eval=skip_harness_eval,

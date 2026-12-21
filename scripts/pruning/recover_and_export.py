@@ -439,26 +439,30 @@ def recover_kl_distill(
     temperature: float = 2.0,
     alpha_kl_task: float = 0.85,
     max_general_nll_regression: float = 0.15,
+    train_all_families: bool = False,
     chunk_size: int = 256,
     seed: int = 42,
 ) -> dict[str, Any]:
     """Recover pruned model via frozen-teacher KL logit distillation with zero-overlap validation.
 
     Matches the frozen base_hf teacher's full 131K-vocab distribution across diverse EN/ZH/Python/
-    JSON/SQL/tool-use sequences + disjoint-family SparkACEHarness trajectories, preventing template
-    memorization and rejecting any checkpoint that regresses general NLL or fails Python AST sanity.
+    JSON/SQL/tool-use sequences + SparkACEHarness trajectories, preventing template memorization
+    and rejecting any checkpoint that regresses general NLL or fails Python AST sanity.
+    With train_all_families=True all 8 task families are used for training (deployment mode); the
+    general probes remain strictly held out and the task-val overlap is reported honestly.
     """
     import random
     from peft import LoraConfig, PeftModel, get_peft_model
     from transformers import AutoModelForCausalLM, AutoTokenizer, get_cosine_schedule_with_warmup
 
-    split = build_non_overlapping_split(train_data, val_data)
+    split = build_non_overlapping_split(train_data, val_data, train_all_families=train_all_families)
     leakage_report = split["leakage_report"]
     log(
-        "Zero-overlap split verified: "
-        f"train_tasks={len(split['train_task_rows'])}, general_distill={len(split['general_distill_rows'])}, "
-        f"val_unseen_tasks={len(split['val_task_rows'])}, val_general_probes={len(split['general_val_probes'])}, "
-        f"exact_dups={leakage_report['exact_duplicate_count']}, max_sim={leakage_report['max_similarity']}"
+        ("All-family split (task-val shares templates): " if train_all_families else "Zero-overlap split verified: ")
+        + f"train_tasks={len(split['train_task_rows'])}, general_distill={len(split['general_distill_rows'])}, "
+        f"val_tasks={len(split['val_task_rows'])}, val_general_probes={len(split['general_val_probes'])}, "
+        f"exact_dups={leakage_report['exact_duplicate_count']}, max_sim={leakage_report['max_similarity']}, "
+        f"general_probe_strict_passed={leakage_report.get('general_probe_strict_passed', leakage_report['passed'])}"
     )
 
     pruned_path = Path(pruned_dir)
@@ -733,6 +737,7 @@ def recover_kl_distill(
         "temperature": temperature,
         "alpha_kl_task": alpha_kl_task,
         "max_general_nll_regression": max_general_nll_regression,
+        "train_all_families": train_all_families,
         "trainable_params": trainable,
         "train_seconds": train_sec,
         "teacher_baseline": {
@@ -1018,11 +1023,12 @@ def evaluate_non_overlapping_val_nll(
     pruned_hf: str | Path | None = None,
     merged_hf: str | Path | None = None,
     max_seq: int = 8192,
+    train_all_families: bool = False,
 ) -> dict[str, Any]:
-    """Evaluate strictly non-overlapping unseen task families + general EN/ZH/Python/JSON probes."""
+    """Evaluate task-val families + general EN/ZH/Python/JSON probes."""
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
-    split = build_non_overlapping_split(train_data, val_data)
+    split = build_non_overlapping_split(train_data, val_data, train_all_families=train_all_families)
     tok = AutoTokenizer.from_pretrained(base_hf, trust_remote_code=True)
     val_task_enc = _encode_records_list(split["val_task_rows"], tok, max_seq=max_seq)
     val_probe_enc = _encode_records_list(split["general_val_probes"], tok, max_seq=4096)
@@ -1355,6 +1361,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     d.add_argument("--temperature", type=float, default=2.0)
     d.add_argument("--alpha-kl-task", type=float, default=0.85)
     d.add_argument("--max-general-nll-regression", type=float, default=0.15)
+    d.add_argument("--train-all-families", action="store_true")
     d.add_argument("--seed", type=int, default=42)
 
     r = sub.add_parser("recover", help="Run recovery LoRA/QLoRA on pruned HF model and merge")
@@ -1427,6 +1434,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             temperature=args.temperature,
             alpha_kl_task=args.alpha_kl_task,
             max_general_nll_regression=args.max_general_nll_regression,
+            train_all_families=args.train_all_families,
             seed=args.seed,
         )
         print(json.dumps(meta, indent=2), flush=True)

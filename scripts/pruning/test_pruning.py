@@ -797,6 +797,14 @@ def test_train_val_zero_overlap_leakage_guard():
         assert len(new_split["val_task_rows"]) == 4
         assert len(new_split["general_val_probes"]) == 12
         assert len(new_split["general_distill_rows"]) == 112
+
+        # Deployment-mode split trains on all 8 families; general probes stay strictly held out.
+        full_split = build_non_overlapping_split(old_train_path, old_val_path, train_all_families=True)
+        assert len(full_split["train_task_rows"]) == 64
+        assert len(full_split["val_task_rows"]) == 16
+        assert len(full_split["general_distill_rows"]) == 112
+        assert full_split["leakage_report"]["general_probe_strict_passed"] is True
+        assert full_split["leakage_report"]["task_val_shares_training_templates"] is True
     else:
         # Always verify built-in general distillation corpus vs held-out general probes has zero leakage
         gen_rep = check_train_val_leakage(

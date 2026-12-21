@@ -105,3 +105,25 @@ modal run scripts/pruning/modal_prune.py --benchmark-only --run-name ffn4608-l28
 ```
 
 - **Attempt 5 cost estimate:** training/export ~25 min L4 = **~$0.60**; benchmark-only (base + pruned, 8 tasks, 240s cap) ~25–35 min = **~$0.60–$0.85**. Total `~$1.2–$1.5`, within the `$3.063` remaining of the `$5.00` cap (after Attempt 4).
+
+## Attempt 6 Results (ffn5632-l28-kl, `$0.5265`; total `~$4.19` of `$9.00` cap)
+
+Lighter FFN cut (`intermediate_size=5632 = 22*256`) with expanded-corpus KL recovery (3 epochs, LoRA r=64):
+
+- Leakage passed: train 160 (48 task + 112 general), val 16 (4 unseen task + 12 probes), 0 exact/near duplicates.
+- General-probe NLL: base `1.1797`, pruned pre-recovery `1.2753` (already inside guard `<=1.3297`), recovered best step 80 `1.2496` (guard pass, merged from accepted best step 80). Unseen-task NLL: base `1.2295`, recovered `0.6003`. Python sanity passed at every eval.
+- GGUF: `1,000,799,104` B (`954.44 MiB`), `106,659,840` B under the `1,107,458,944` gate (`-9.63%`), 0 alignment fallbacks, SHA-256 `d2afcbdfba2be694c8d5ea5a10001cfc66ab9b96249e62effdae070c94b0f1c9`.
+- M5 Metal (32K ctx): `954.4 MiB` file, peak RSS `1594.3 MiB`, prefill `2089.7 tok/s`, decode `80.9 tok/s` (base `1686.8 MiB`, `2315.3 MiB`, `1745.9`, `62.2`; ffn4608 `852.7 MiB`, `1533.8 MiB`, `2192.7`, `81.8`).
+- Fixed 8-task CUDA benchmark (Attempt 6b): base `0/8`, pruned `1/8` (receipts-08 pass, reward `0.9958`), mean reward `0.1245`, decode `177.82` vs `160.17 tok/s` (`1.11x`), 2 cancelled requests vs 32 for kl2, 0 replies at 4096+ tokens. Unseen families memo/slides failed. Base has scored `0, 1, 2, 0` of 8 across CUDA runs, so the suite is too noisy to prove a one-task gap.
+- Local M5 fixed eval of ffn5632: `0/8`, 4 slow-turn timeouts (4096-token reasoning turns at ~30-35 tok/s on M5), 0 repetition truncations.
+
+### Attempt 7 (deployment-mode all-family split, commit `9230e87`)
+
+`--train-all-families` trains on all 8 synthetic families (64 train rows) + 112 general rows; general probes stay strictly held out, while task-val rows share templates with training (reported honestly in `leakage_report`).
+
+```sh
+modal run scripts/pruning/modal_prune.py \
+  --target-intermediate-size 5632 --drop-swa-layers 0 --method wanda \
+  --recovery-mode kl_distill --epochs 2.0 --lora-r 64 --lora-alpha 128 \
+  --train-all-families --run-name ffn5632-l28-kl-allfam
+```

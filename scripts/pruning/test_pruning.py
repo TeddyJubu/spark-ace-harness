@@ -1110,3 +1110,192 @@ def test_modal_cpu_ram_gpu_cost_accounting(monkeypatch):
         mp.estimate_modal_cost_usd(60, gpu="UNKNOWN_GPU", cpu=8, memory_mib=32768)
 
 
+def test_colab_bench_cli_subparser_and_saved_server(tmp_path, monkeypatch):
+    from scripts.pruning import colab_bench as cb
+
+    # Regression for Bug 2: main() previously called r.parse_args() on the subparser, rejecting "run".
+    parsed = cb.parse_args(
+        [
+            "run",
+            "--work-dir",
+            str(tmp_path / "work"),
+            "--model",
+            f"attempt11={tmp_path / 'a11.gguf'}",
+            "--limit",
+            "6",
+            "--quantize-timeout",
+            "1500",
+        ]
+    )
+    assert parsed.cmd == "run"
+    assert parsed.work_dir == str(tmp_path / "work")
+    assert parsed.model == [f"attempt11={tmp_path / 'a11.gguf'}"]
+    assert parsed.limit == 6
+    assert parsed.quantize_timeout == 1500
+
+    # Also accept flag-only invocation (no regression if someone omits the `run` subcommand).
+    parsed_no_sub = cb.parse_args(["--work-dir", str(tmp_path / "work"), "--limit", "3"])
+    assert parsed_no_sub.cmd == "run"
+    assert parsed_no_sub.limit == 3
+    assert parsed_no_sub.quantize_timeout >= 900
+
+    # Verify main(["run", ...]) parses cleanly and reaches ensure_repo without argparse exit.
+    reached: list[Path] = []
+    monkeypatch.setattr(cb, "ensure_repo", lambda repo_dir, setup: (_ for _ in ()).throw(RuntimeError(f"reached:{repo_dir}:{setup}")))
+    with pytest.raises(RuntimeError, match="reached:"):
+        cb.main(["run", "--work-dir", str(tmp_path / "work"), "--repo-dir", str(tmp_path / "repo")])
+    assert not reached
+
+    # Saved llama-server binary skips cloning/building even when build=False.
+    saved = tmp_path / "saved-llama-server"
+    saved.write_text("#!/bin/sh\n", encoding="utf-8")
+    assert cb.ensure_server(tmp_path / "missing-llama", build=False, server_bin=saved) == saved.resolve()
+    with pytest.raises(FileNotFoundError, match="Saved llama-server binary missing"):
+        cb.ensure_server(tmp_path / "missing-llama", build=False, server_bin=tmp_path / "nope")
+
+
+def test_colab_bench_ensure_repo_without_ensurepip(tmp_path, monkeypatch):
+    import hashlib
+    import subprocess as _subprocess
+
+    from scripts.pruning import colab_bench as cb
+
+    # Source must never invoke bare `python -m venv <dir>` without `--without-pip`.
+    src = (Path(__file__).resolve().parent / "colab_bench.py").read_text(encoding="utf-8")
+    assert '["-m", "venv", str(' not in src
+    assert '"-m", "venv", str(venv)' not in src
+    assert "--without-pip" in src
+
+    repo = tmp_path / "repo"
+    (repo / "packages/core/src/engine").mkdir(parents=True)
+    (repo / "packages/core/src/engine/engine.js").write_text("// stub\n", encoding="utf-8")
+    (repo / "node_modules").mkdir()
+    (repo / "resources/python").mkdir(parents=True)
+    (repo / "resources/python/requirements.in").write_text("openpyxl>=3.1,<4\n", encoding="utf-8")
+    lock_bytes = b"openpyxl==3.1.5\n"
+    (repo / "resources/python/requirements.lock").write_bytes(lock_bytes)
+
+    # Plant a partial/broken venv (simulating a previous failed ensurepip run that left bin/python behind).
+    stale_py = repo / ".bench-venv/bin/python"
+    stale_py.parent.mkdir(parents=True)
+    stale_py.write_text("stale", encoding="utf-8")
+
+    calls: list[list[str]] = []
+
+    def fake_run(cmd, *, cwd=None, timeout=None, check=True, env=None):
+        calls.append(list(cmd))
+        if "-m" in cmd and "venv" in cmd:
+            assert "--without-pip" in cmd, f"venv must pass --without-pip to avoid ensurepip: {cmd}"
+            vdir = Path(cmd[-1])
+            (vdir / "bin").mkdir(parents=True, exist_ok=True)
+            (vdir / "bin/python").write_text("fresh", encoding="utf-8")
+        return _subprocess.CompletedProcess(cmd, 0)
+
+    monkeypatch.setattr(cb, "ensure_node", lambda: None)
+    monkeypatch.setattr(cb, "run", fake_run)
+
+    cb.ensure_repo(repo, setup=True)
+    assert any("--without-pip" in c for c in calls), f"expected venv --without-pip call, got {calls}"
+    pip_calls = [c for c in calls if "pip" in c and "--python" in c and "install" in c]
+    assert pip_calls, f"expected host pip --python install call, got {calls}"
+    assert stale_py.read_text(encoding="utf-8") == "fresh"
+    assert (repo / ".bench-venv/.bench-venv-ready").is_file()
+    marker = json.loads((repo / ".bench-venv/.sparkaceharness-lock.json").read_text(encoding="utf-8"))
+    assert marker["sha256"] == hashlib.sha256(lock_bytes).hexdigest()
+
+    # Re-running setup=True on a ready venv skips recreating/reinstalling.
+    calls.clear()
+    cb.ensure_repo(repo, setup=True)
+    assert calls == []
+
+    # Fallback path: if `venv --without-pip` fails and `uv` is unavailable, fall back to `virtualenv`.
+    venv2 = tmp_path / "venv-fallback"
+    fb_calls: list[list[str]] = []
+
+    def fake_run_fallback(cmd, *, cwd=None, timeout=None, check=True, env=None):
+        fb_calls.append(list(cmd))
+        if "-m" in cmd and "venv" in cmd:
+            return _subprocess.CompletedProcess(cmd, 1)
+        if "-m" in cmd and "virtualenv" in cmd and "--version" in cmd:
+            return _subprocess.CompletedProcess(cmd, 1)
+        if "-m" in cmd and "virtualenv" in cmd and "-p" in cmd:
+            vdir = Path(cmd[-1])
+            (vdir / "bin").mkdir(parents=True, exist_ok=True)
+            (vdir / "bin/python").write_text("ve-py", encoding="utf-8")
+        return _subprocess.CompletedProcess(cmd, 0)
+
+    monkeypatch.setattr(cb, "run", fake_run_fallback)
+    monkeypatch.setattr(cb.shutil, "which", lambda _name: None)
+    cb.ensure_bench_venv(venv2, repo)
+    assert any("virtualenv" in c and "install" in c for c in fb_calls), f"expected virtualenv install, got {fb_calls}"
+    assert any("-m" in c and "virtualenv" in c and "-p" in c for c in fb_calls), f"expected virtualenv create, got {fb_calls}"
+    assert any(c[0].endswith("/bin/python") and "pip" in c and "install" in c for c in fb_calls)
+
+
+def test_export_gguf_quantize_timeout_configurable_and_adequate(tmp_path, monkeypatch):
+    import inspect
+    import subprocess as _subprocess
+
+    from scripts.pruning import colab_bench as cb
+    from scripts.pruning import recover_and_export as re_mod
+
+    sig = inspect.signature(re_mod.export_gguf)
+    assert "quantize_timeout" in sig.parameters
+    assert sig.parameters["quantize_timeout"].default >= 900
+
+    hf_dir = tmp_path / "hf"
+    hf_dir.mkdir()
+    (hf_dir / "config.json").write_text(
+        json.dumps({"intermediate_size": 5632, "num_hidden_layers": 2, "layer_types": ["sliding_attention", "full_attention"]}),
+        encoding="utf-8",
+    )
+    llama_dir = tmp_path / "llama"
+    (llama_dir / "build/bin").mkdir(parents=True)
+    (llama_dir / "convert_hf_to_gguf.py").write_text("# stub\n", encoding="utf-8")
+    qbin = llama_dir / "build/bin/llama-quantize"
+    qbin.write_text("#!/bin/sh\n", encoding="utf-8")
+    out_gguf = tmp_path / "out/base-Q4_K_M.gguf"
+
+    seen: list[tuple[list[str], int | None]] = []
+
+    def fake_run_cmd(cmd, *, cwd=None, timeout=None, check=True, env=None):
+        seen.append((list(cmd), timeout))
+        if str(qbin) == str(cmd[0]):
+            Path(cmd[2]).write_bytes(b"GGUF" + b"\x00" * 32)
+        return _subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(re_mod, "run_cmd", fake_run_cmd)
+    info = re_mod.export_gguf(
+        hf_dir=hf_dir,
+        llama_dir=llama_dir,
+        gguf_out=out_gguf,
+        llama_quantize_bin=qbin,
+        enforce_size_gate=False,
+        quantize_timeout=1800,
+    )
+    q_calls = [(c, t) for c, t in seen if str(qbin) == str(c[0])]
+    assert len(q_calls) == 1 and q_calls[0][1] == 1800
+    assert info["gguf_bytes"] == 36
+
+    # colab_bench.ensure_base_gguf forwards quantize_timeout to export_gguf.
+    forwarded: list[int | None] = []
+    monkeypatch.setattr(
+        "scripts.pruning.colab_runner.ensure_base_hf",
+        lambda base_hf, download: hf_dir,
+    )
+    monkeypatch.setattr(
+        "scripts.pruning.colab_runner.ensure_quantize_binary",
+        lambda llama_d, build: qbin,
+    )
+    monkeypatch.setattr(
+        re_mod,
+        "export_gguf",
+        lambda **kw: (forwarded.append(kw.get("quantize_timeout")), Path(kw["gguf_out"]).write_bytes(b"GGUF"))[0] or {},
+    )
+    work2 = tmp_path / "work2"
+    work2.mkdir()
+    cb.ensure_base_gguf(work2, hf_dir, llama_dir, download=False, build_quantize=False, quantize_timeout=1500)
+    assert forwarded == [1500]
+
+
+

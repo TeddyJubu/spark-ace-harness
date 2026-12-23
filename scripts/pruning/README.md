@@ -242,6 +242,15 @@ python scripts/pruning/colab_bench.py run \
   --limit 12 --wall-ms 240000 --max-steps 35 --timeout 270
 ```
 
-It builds a T4 CUDA `llama-server` (`sm_75`), clones/sets up the harness repo + venv, exports
-base-Q4_K_M.gguf from base_hf if missing (added automatically), and runs
-`bench_mac_admin.py` per model, writing `mac_bench_report.json`.
+It builds a T4 CUDA `llama-server` (`sm_75`), clones/sets up the harness repo + venv (using
+`venv --without-pip` + host `pip --python` / `uv` / `virtualenv` fallback so Colab Python 3.13
+without `ensurepip` works), exports `base-Q4_K_M.gguf` from `base_hf` if missing (added
+automatically), and runs `bench_mac_admin.py` per model, writing `mac_bench_report.json`.
+
+- **Do not run base GGUF export (`llama-quantize`) concurrently with the `sm_75` CUDA
+  `llama-server` build** on 2-core Colab boxes; `colab_bench.py` runs them sequentially and
+  defaults `--quantize-timeout` to `1200` seconds (overridable).
+- Pass `--llama-server /path/to/saved/llama-server` (or keep it at
+  `<llama-dir>/build-t4/bin/llama-server`) to skip rebuilding when a saved binary already exists.
+- On Kaggle 2x T4 (4 CPU cores), override the `/content/*` defaults via `--work-dir`,
+  `--base-hf`, `--llama-dir`, and `--repo-dir` under `/kaggle/working`.

@@ -1014,6 +1014,7 @@ def export_gguf(
     llama_quantize_bin: str | Path | None = None,
     enforce_size_gate: bool = True,
     keep_f16: bool = False,
+    quantize_timeout: int = 1200,
 ) -> dict[str, Any]:
     """Convert Spark2_5 HF checkpoint to F16 GGUF, quantize to Q4_K_M, and verify alignment + size gate."""
     hf_path = Path(hf_dir)
@@ -1047,7 +1048,7 @@ def export_gguf(
             [sys.executable, str(llama_path / "convert_hf_to_gguf.py"), str(hf_path), "--outfile", str(f16_path), "--outtype", "f16"],
             timeout=600,
         )
-        q_proc = run_cmd([str(quant_bin), str(f16_path), str(q_path), quant_type], timeout=300)
+        q_proc = run_cmd([str(quant_bin), str(f16_path), str(q_path), quant_type], timeout=quantize_timeout)
         export_sec = round(time.monotonic() - t0, 2)
     finally:
         if not keep_f16 and f16_path.exists():
@@ -1450,6 +1451,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     e.add_argument("--llama-quantize-bin", default=None)
     e.add_argument("--no-size-gate", action="store_true")
     e.add_argument("--keep-f16", action="store_true")
+    e.add_argument("--quantize-timeout", type=int, default=1200)
 
     v = sub.add_parser("val-nll", help="Evaluate held-out 16-task val NLL")
     v.add_argument("--base-hf", required=True)
@@ -1527,6 +1529,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             llama_quantize_bin=args.llama_quantize_bin,
             enforce_size_gate=not args.no_size_gate,
             keep_f16=args.keep_f16,
+            quantize_timeout=args.quantize_timeout,
         )
         print(json.dumps(info, indent=2), flush=True)
     elif args.cmd == "val-nll":

@@ -22,12 +22,14 @@ Notes:
 from __future__ import annotations
 
 import argparse
+import glob
 import hashlib
 import json
 import os
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.request
 from pathlib import Path
@@ -204,6 +206,60 @@ def ensure_repo(repo_dir: Path, setup: bool) -> Path:
     return repo_dir
 
 
+DEFAULT_CUDA_DRIVER_DIRS: tuple[str, ...] = (
+    "/usr/lib/x86_64-linux-gnu",
+    "/usr/local/nvidia/lib64",
+    "/usr/lib64",
+    "/usr/lib/aarch64-linux-gnu",
+)
+DEFAULT_CUDA_STUB_PATTERNS: tuple[str, ...] = (
+    "/usr/local/cuda/lib64/stubs/libcuda.so",
+    "/usr/local/cuda/targets/*/lib/stubs/libcuda.so",
+    "/usr/local/cuda-*/targets/*/lib/stubs/libcuda.so",
+)
+
+
+def prepare_cuda_driver_cmake_env(
+    base_env: dict[str, str] | None = None,
+    *,
+    driver_dirs: Sequence[str | Path] | None = None,
+    stub_patterns: Sequence[str] | None = None,
+) -> tuple[dict[str, str], Path | None]:
+    """Ensure CMake can find `libcuda.so` for CUDA::cuda_driver on CUDA 13 images.
+
+    When `libcuda.so.1` exists in a driver directory without an unversioned `libcuda.so`,
+    creates a temporary directory containing a `libcuda.so` symlink and prepends it to
+    `CMAKE_LIBRARY_PATH`. Falls back to CUDA toolkit stubs if no driver `.so.1` is present.
+    Returns `(env, temp_dir_to_cleanup_or_None)`.
+    """
+    env = dict(os.environ if base_env is None else base_env)
+    dirs = DEFAULT_CUDA_DRIVER_DIRS if driver_dirs is None else driver_dirs
+    patterns = DEFAULT_CUDA_STUB_PATTERNS if stub_patterns is None else stub_patterns
+    existing_cmake_dirs = [p for p in env.get("CMAKE_LIBRARY_PATH", "").split(os.pathsep) if p]
+    for d in list(dirs) + existing_cmake_dirs:
+        if (Path(d) / "libcuda.so").exists():
+            return env, None
+
+    for d in dirs:
+        so1 = Path(d) / "libcuda.so.1"
+        if so1.exists():
+            tmp_dir = Path(tempfile.mkdtemp(prefix="colab-libcuda-"))
+            os.symlink(str(so1), str(tmp_dir / "libcuda.so"))
+            env["CMAKE_LIBRARY_PATH"] = os.pathsep.join([str(tmp_dir), *existing_cmake_dirs])
+            log(f"Created libcuda.so fallback symlink in {tmp_dir} -> {so1}")
+            return env, tmp_dir
+
+    for pattern in patterns:
+        hits = sorted(glob.glob(pattern))
+        if hits:
+            stub_dir = str(Path(hits[0]).parent)
+            env["CMAKE_LIBRARY_PATH"] = os.pathsep.join([stub_dir, *existing_cmake_dirs])
+            log(f"Using CUDA toolkit stub directory for CMAKE_LIBRARY_PATH: {stub_dir}")
+            return env, None
+
+    return env, None
+
+
 def ensure_server(llama_dir: Path, build: bool, *, server_bin: str | Path | None = None) -> Path:
     if server_bin:
         custom = Path(server_bin).expanduser().resolve()
@@ -219,16 +275,22 @@ def ensure_server(llama_dir: Path, build: bool, *, server_bin: str | Path | None
     if not build:
         raise FileNotFoundError(f"T4 llama-server missing at {server}; pass --build-server or --llama-server")
     jobs = str(max(1, min(4, os.cpu_count() or 2)))
-    run(
-        [
-            "cmake", "-S", str(llama_dir), "-B", str(llama_dir / "build-t4"),
-            "-DGGML_CUDA=ON", "-DCMAKE_CUDA_ARCHITECTURES=75",
-            "-DLLAMA_CURL=OFF", "-DLLAMA_BUILD_TESTS=OFF", "-DLLAMA_BUILD_EXAMPLES=OFF",
-            "-DLLAMA_BUILD_SERVER=ON", "-DLLAMA_USE_PREBUILT_UI=OFF", "-DLLAMA_BUILD_UI=OFF",
-        ],
-        timeout=600,
-    )
-    run(["cmake", "--build", str(llama_dir / "build-t4"), "--target", "llama-server", "-j", jobs], timeout=3600)
+    cmake_env, cuda_tmp_dir = prepare_cuda_driver_cmake_env()
+    try:
+        run(
+            [
+                "cmake", "-S", str(llama_dir), "-B", str(llama_dir / "build-t4"),
+                "-DGGML_CUDA=ON", "-DCMAKE_CUDA_ARCHITECTURES=75",
+                "-DLLAMA_CURL=OFF", "-DLLAMA_BUILD_TESTS=OFF", "-DLLAMA_BUILD_EXAMPLES=OFF",
+                "-DLLAMA_BUILD_SERVER=ON", "-DLLAMA_USE_PREBUILT_UI=OFF", "-DLLAMA_BUILD_UI=OFF",
+            ],
+            timeout=600,
+            env=cmake_env,
+        )
+        run(["cmake", "--build", str(llama_dir / "build-t4"), "--target", "llama-server", "-j", jobs], timeout=3600, env=cmake_env)
+    finally:
+        if cuda_tmp_dir is not None:
+            shutil.rmtree(cuda_tmp_dir, ignore_errors=True)
     if not server.is_file():
         raise RuntimeError(f"llama-server build produced no binary at {server}")
     return server
@@ -298,6 +360,7 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--max-steps", type=int, default=35)
     r.add_argument("--timeout", type=int, default=270)
     r.add_argument("--port", type=int, default=18080)
+    r.add_argument("--trace-dir", default="", help="Optional directory to dump full per-task traces + verifier diffs")
     return ap
 
 
@@ -362,12 +425,15 @@ def main(argv: Sequence[str] | None = None) -> None:
                 env.pop("PYTHONPATH", None)
                 env.pop("PYTHONHOME", None)
                 t0 = time.monotonic()
+                bench_cmd = [
+                    str(venv_py), str(repo / "scripts/pruning/bench_mac_admin.py"), name, str(out_jsonl),
+                    "--limit", str(args.limit), "--wall-ms", str(args.wall_ms),
+                    "--max-steps", str(args.max_steps), "--timeout", str(args.timeout),
+                ]
+                if args.trace_dir:
+                    bench_cmd.extend(["--trace-dir", str(Path(args.trace_dir).expanduser().resolve())])
                 run(
-                    [
-                        str(venv_py), str(repo / "scripts/pruning/bench_mac_admin.py"), name, str(out_jsonl),
-                        "--limit", str(args.limit), "--wall-ms", str(args.wall_ms),
-                        "--max-steps", str(args.max_steps), "--timeout", str(args.timeout),
-                    ],
+                    bench_cmd,
                     env=env,
                     timeout=max(600, args.limit * (args.timeout + 30)),
                 )
@@ -381,6 +447,7 @@ def main(argv: Sequence[str] | None = None) -> None:
                     "total": len(rows),
                     "rows": rows,
                     "cancels": server_log.read_text(encoding="utf-8", errors="ignore").count("cancel task"),
+                    **({"trace_dir": str(Path(args.trace_dir).expanduser().resolve() / name)} if args.trace_dir else {}),
                 }
                 log(f"{name}: passed {passed}/{len(rows)} cancels={report['models'][name]['cancels']}")
             finally:

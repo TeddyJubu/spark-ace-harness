@@ -10,6 +10,7 @@ from __future__ import annotations
 import ast
 import json
 import math
+import shutil
 from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -1296,6 +1297,247 @@ def test_export_gguf_quantize_timeout_configurable_and_adequate(tmp_path, monkey
     work2.mkdir()
     cb.ensure_base_gguf(work2, hf_dir, llama_dir, download=False, build_quantize=False, quantize_timeout=1500)
     assert forwarded == [1500]
+
+
+def test_bench_mac_admin_trace_dump_verifier_diff_and_timeout_salvage(tmp_path, monkeypatch):
+    import subprocess as _subprocess
+
+    from scripts.pruning import bench_mac_admin as bma
+
+    # Verify bench_bridge.mjs captures native kernel sessions/conversation.jsonl and gateway warnings.
+    bridge_src = (Path(__file__).resolve().parent / "bench_bridge.mjs").read_text(encoding="utf-8")
+    assert "conversation.jsonl" in bridge_src
+    assert "sessionEntries" in bridge_src
+    assert "gatewayWarnings" in bridge_src
+
+    spec = bma.build_task("json_merge", 500)
+    try:
+        # 1) Fake bridge that writes a wrong merged JSON, omits conflicts JSON, and emits full sessionEntries.
+        fake_bridge = tmp_path / "fake_bridge.mjs"
+        fake_bridge.write_text(
+            """
+import fs from 'node:fs';
+import path from 'node:path';
+const [ws, prompt, record] = process.argv.slice(2);
+const expectedKeys = Object.keys(JSON.parse(process.env.FAKE_EXPECTED_FILES));
+const firstOut = expectedKeys[0];
+fs.writeFileSync(path.join(ws, firstOut), JSON.stringify({ wrong: true }) + '\\n');
+const payload = {
+  status: 'ok',
+  error: null,
+  conversationId: '00000000-0000-4000-8000-000000000001',
+  limits: { wallMs: 180000, steps: 35, tokens: 300000 },
+  runFinished: { type: 'run.finished', runId: 'r1' },
+  phases: [{ phase: 'model', detail: null }],
+  interactions: [],
+  gatewayWarnings: ['[gateway] test warning'],
+  messages: [{ id: 'm1', role: 'assistant', parts: [{ type: 'text', text: 'done' }] }],
+  sessionEntries: [
+    {
+      type: 'message',
+      timestamp: 1000,
+      message: {
+        role: 'assistant',
+        stopReason: 'toolUse',
+        usage: { input: 100, output: 25, cacheRead: 10, cacheWrite: 0, totalTokens: 135 },
+        content: [
+          { type: 'thinking', thinking: 'inspect files' },
+          { type: 'toolCall', id: 'tc1', name: 'bash', arguments: { command: 'ls inputs' } },
+        ],
+      },
+    },
+    {
+      type: 'message',
+      timestamp: 1001,
+      message: {
+        role: 'toolResult',
+        toolCallId: 'tc1',
+        toolName: 'bash',
+        isError: true,
+        content: [{ type: 'text', text: 'ls: missing' }],
+      },
+    },
+    {
+      type: 'compaction',
+      id: 'cmp1',
+      tokensBefore: 24000,
+      firstKeptEntryId: 'e1',
+      summary: 'compacted summary',
+    },
+    {
+      type: 'message',
+      timestamp: 1002,
+      message: {
+        role: 'assistant',
+        stopReason: 'stop',
+        usage: { input: 150, output: 15, cacheRead: 50, cacheWrite: 0, totalTokens: 215 },
+        content: [{ type: 'text', text: 'Finished task.' }],
+      },
+    },
+  ],
+};
+fs.writeFileSync(record, JSON.stringify(payload));
+""".strip() + "\n",
+            encoding="utf-8",
+        )
+        monkeypatch.setenv("FAKE_EXPECTED_FILES", json.dumps({k: True for k in sorted(spec["expected"])}))
+
+        # Opt-in check: without trace_dir, no trace_path is emitted.
+        row_no_trace = bma.run_task(
+            spec,
+            "base",
+            bridge_path=fake_bridge,
+            wall_ms=180000,
+            max_steps=35,
+            timeout=30,
+        )
+        assert "trace_path" not in row_no_trace
+        assert row_no_trace["steps"] == 2
+        assert row_no_trace["tool_calls"] == 1
+        assert row_no_trace["tool_errors"] == 1
+        assert row_no_trace["stop_reasons"] == ["toolUse", "stop"]
+
+        # With trace_dir, writes full structured trace + verifier diffs.
+        trace_dir = tmp_path / "traces"
+        row = bma.run_task(
+            spec,
+            "attempt11",
+            bridge_path=fake_bridge,
+            wall_ms=180000,
+            max_steps=35,
+            timeout=30,
+            trace_dir=trace_dir,
+        )
+        assert row["passed"] is False
+        trace_file = Path(row["trace_path"])
+        assert trace_file.is_file()
+        assert trace_file.parent == trace_dir / "attempt11"
+        tr = json.loads(trace_file.read_text(encoding="utf-8"))
+        assert tr["summary"]["step_count"] == 2
+        assert tr["summary"]["tool_call_count"] == 1
+        assert tr["summary"]["tool_error_count"] == 1
+        assert tr["summary"]["compaction_count"] == 1
+        assert tr["summary"]["stop_reasons"] == ["toolUse", "stop"]
+        assert tr["summary"]["token_totals"] == {"input": 250, "output": 40, "cache_read": 60, "cache_write": 0, "total": 350}
+        assert tr["steps"][0]["thinking"] == "inspect files"
+        assert tr["steps"][0]["tool_calls"][0]["result"]["is_error"] is True
+        assert tr["gateway_warnings"] == ["[gateway] test warning"]
+        exp_keys = sorted(spec["expected"].keys())
+        assert tr["verifier"]["diffs"][exp_keys[0]]["status"] == "wrong"
+        assert "--- expected/" in tr["verifier"]["diffs"][exp_keys[0]]["diff"]
+        assert tr["verifier"]["diffs"][exp_keys[1]]["status"] == "missing"
+
+        # 2) Timeout salvage: bridge writes live kernel session jsonl then hangs past timeout.
+        hang_bridge = tmp_path / "hang_bridge.mjs"
+        hang_bridge.write_text(
+            """
+import fs from 'node:fs';
+import path from 'node:path';
+const [ws] = process.argv.slice(2);
+const sdir = path.join(ws, '..', 'runtime-data', 'conversations', '00000000-0000-4000-8000-000000000002', 'sessions');
+fs.mkdirSync(sdir, { recursive: true });
+fs.writeFileSync(
+  path.join(sdir, 'conversation.jsonl'),
+  JSON.stringify({
+    type: 'message',
+    message: { role: 'assistant', stopReason: 'length', usage: { input: 20, output: 10 }, content: [{ type: 'thinking', thinking: 'looping...' }] },
+  }) + '\\n',
+);
+setTimeout(() => {}, 60000);
+""".strip() + "\n",
+            encoding="utf-8",
+        )
+        row_to = bma.run_task(
+            spec,
+            "attempt11",
+            bridge_path=hang_bridge,
+            wall_ms=1000,
+            max_steps=5,
+            timeout=1,
+            trace_dir=trace_dir / "timeout-case",
+        )
+        assert row_to["status"] == "timeout"
+        tr_to = json.loads(Path(row_to["trace_path"]).read_text(encoding="utf-8"))
+        assert tr_to["summary"]["step_count"] == 1
+        assert tr_to["summary"]["stop_reasons"] == ["length"]
+        assert tr_to["steps"][0]["thinking"] == "looping..."
+    finally:
+        shutil.rmtree(spec["ref_root"], ignore_errors=True)
+
+
+def test_colab_bench_libcuda_fallback_and_trace_dir_passthrough(tmp_path, monkeypatch):
+    import os as _os
+    import subprocess as _subprocess
+
+    from scripts.pruning import colab_bench as cb
+
+    # 1) When libcuda.so.1 exists without libcuda.so, prepare_cuda_driver_cmake_env creates a symlink dir
+    #    and prepends it to CMAKE_LIBRARY_PATH while preserving prior entries.
+    drv_dir = tmp_path / "drv"
+    drv_dir.mkdir()
+    so1 = drv_dir / "libcuda.so.1"
+    so1.write_bytes(b"ELF")
+    env, tmp_dir = cb.prepare_cuda_driver_cmake_env(
+        {"CMAKE_LIBRARY_PATH": "/existing/lib"},
+        driver_dirs=[drv_dir],
+        stub_patterns=[],
+    )
+    try:
+        assert tmp_dir is not None and tmp_dir.is_dir()
+        link = tmp_dir / "libcuda.so"
+        assert link.is_symlink() and Path(_os.readlink(link)) == so1
+        assert env["CMAKE_LIBRARY_PATH"] == f"{tmp_dir}{_os.pathsep}/existing/lib"
+    finally:
+        if tmp_dir is not None:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    # 2) When libcuda.so already exists, no temp dir is created.
+    (drv_dir / "libcuda.so").write_bytes(b"ELF")
+    env2, tmp_dir2 = cb.prepare_cuda_driver_cmake_env(
+        {"CMAKE_LIBRARY_PATH": "/existing/lib"},
+        driver_dirs=[drv_dir],
+        stub_patterns=[],
+    )
+    assert tmp_dir2 is None
+    assert env2["CMAKE_LIBRARY_PATH"] == "/existing/lib"
+
+    # 3) ensure_server passes cmake_env to cmake configure & build and cleans up temp symlink dir afterwards.
+    llama_dir = tmp_path / "llama"
+    llama_dir.mkdir()
+    (llama_dir / "convert_hf_to_gguf.py").write_text("# stub\n", encoding="utf-8")
+    drv_only_so1 = tmp_path / "drv_cuda13"
+    drv_only_so1.mkdir()
+    (drv_only_so1 / "libcuda.so.1").write_bytes(b"ELF")
+    monkeypatch.setattr(cb, "DEFAULT_CUDA_DRIVER_DIRS", (str(drv_only_so1),))
+    monkeypatch.setattr(cb, "DEFAULT_CUDA_STUB_PATTERNS", ())
+    monkeypatch.delenv("CMAKE_LIBRARY_PATH", raising=False)
+
+    seen_cmake: list[tuple[list[str], str | None, bool]] = []
+
+    def fake_run(cmd, *, cwd=None, timeout=None, check=True, env=None):
+        clp = env.get("CMAKE_LIBRARY_PATH") if env else None
+        has_link = bool(clp and (Path(clp.split(_os.pathsep)[0]) / "libcuda.so").is_symlink())
+        seen_cmake.append((list(cmd), clp, has_link))
+        if "--build" in cmd:
+            srv = llama_dir / "build-t4/bin/llama-server"
+            srv.parent.mkdir(parents=True, exist_ok=True)
+            srv.write_text("#!/bin/sh\n", encoding="utf-8")
+        return _subprocess.CompletedProcess(cmd, 0)
+
+    monkeypatch.setattr(cb, "run", fake_run)
+    srv = cb.ensure_server(llama_dir, build=True)
+    assert srv.is_file()
+    assert len(seen_cmake) == 2
+    assert all(has_link for _, _, has_link in seen_cmake), f"cmake must see libcuda.so symlink: {seen_cmake}"
+    created_tmp = Path(seen_cmake[0][1].split(_os.pathsep)[0])
+    assert not created_tmp.exists(), "temp libcuda symlink dir must be cleaned up after build"
+
+    # 4) --trace-dir parses and is forwarded by colab_bench.py to bench_mac_admin.py.
+    parsed = cb.parse_args(["run", "--work-dir", str(tmp_path / "w"), "--trace-dir", str(tmp_path / "tr")])
+    assert parsed.trace_dir == str(tmp_path / "tr")
+    cb_src = (Path(__file__).resolve().parent / "colab_bench.py").read_text(encoding="utf-8")
+    assert '"--trace-dir"' in cb_src
+
 
 
 

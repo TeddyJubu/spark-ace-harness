@@ -85,10 +85,18 @@ def ensure_base_hf(base_hf: Path, download: bool) -> Path:
     return base_hf
 
 
-def ensure_quantize_binary(llama_dir: Path, build: bool) -> Path:
+def ensure_quantize_binary(llama_dir: Path, build: bool, *, quantize_bin: str | Path | None = None) -> Path:
+    if quantize_bin:
+        custom = Path(quantize_bin).expanduser().resolve()
+        if not custom.is_file():
+            raise FileNotFoundError(f"Saved llama-quantize binary missing at {custom}")
+        return custom
     quant = llama_dir / "build" / "bin" / "llama-quantize"
     if quant.is_file():
         return quant
+    alt = llama_dir / "build-t4" / "bin" / "llama-quantize"
+    if alt.is_file():
+        return alt
     if not (llama_dir / "convert_hf_to_gguf.py").is_file():
         if not build:
             raise FileNotFoundError(f"llama.cpp missing at {llama_dir}; pass --build-quantize")
@@ -240,7 +248,11 @@ def run_pipeline(args: argparse.Namespace) -> dict[str, Any]:
     paths = resolve_data_paths(data_dir, args.mode, train_data=args.train_data, val_data=args.val_data)
     base_hf = ensure_base_hf(Path(args.base_hf).expanduser().resolve(), args.download_base)
     llama_dir = Path(args.llama_dir).expanduser().resolve()
-    quant_bin = ensure_quantize_binary(llama_dir, args.build_quantize)
+    quant_bin = ensure_quantize_binary(
+        llama_dir,
+        args.build_quantize,
+        quantize_bin=getattr(args, "llama_quantize", "") or None,
+    )
 
     report_path = work / "PRUNING_REPORT.json"
     report: dict[str, Any] = {
@@ -309,8 +321,8 @@ def run_pipeline(args: argparse.Namespace) -> dict[str, Any]:
             report["recovery"] = recover_kl_distill(
                 base_hf_dir=base_hf,
                 pruned_dir=pruned_hf,
-                train_data=paths["train_sft"],
-                val_data=paths["val_sft"],
+                train_data=paths["train_recovery"],
+                val_data=paths["val_recovery"],
                 adapter_dir=adapter_dir,
                 merged_dir=merged_hf,
                 epochs=args.epochs,
@@ -318,7 +330,13 @@ def run_pipeline(args: argparse.Namespace) -> dict[str, Any]:
                 lora_r=args.lora_r,
                 lora_alpha=args.lora_alpha,
                 lora_dropout=args.lora_dropout,
+                max_seq=args.max_seq,
+                temperature=args.temperature,
+                alpha_kl_task=args.alpha_kl_task,
+                max_general_nll_regression=args.max_general_nll_regression,
                 train_all_families=args.train_all_families,
+                enable_cot_guard=not args.disable_cot_guard,
+                min_cot_chars=args.min_cot_chars,
             )
             save_report()
 
@@ -340,8 +358,8 @@ def run_pipeline(args: argparse.Namespace) -> dict[str, Any]:
         if not args.skip_val_nll:
             report["val_nll"] = evaluate_non_overlapping_val_nll(
                 base_hf=base_hf,
-                train_data=paths["train_sft"],
-                val_data=paths["val_sft"],
+                train_data=paths["train_recovery"],
+                val_data=paths["val_recovery"],
                 out_json=work / "val_nll.json",
                 pruned_hf=pruned_hf,
                 merged_hf=merged_hf,
@@ -372,6 +390,7 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--val-data", default="", help="Override SFT val JSONL (e.g. scripts/pruning/data/val_mac_admin_sft.jsonl)")
     r.add_argument("--base-hf", default="/content/base_hf")
     r.add_argument("--llama-dir", default="/content/llama.cpp")
+    r.add_argument("--llama-quantize", default="", help="Optional path to prebuilt llama-quantize binary")
     r.add_argument("--run-name", default="ffn5632-l28-sft-real")
     r.add_argument("--mode", choices=("sft", "kl_distill"), default="sft")
     r.add_argument("--target-intermediate-size", type=int, default=5632)
@@ -382,6 +401,12 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--lora-r", type=int, default=32)
     r.add_argument("--lora-alpha", type=int, default=64)
     r.add_argument("--lora-dropout", type=float, default=0.10)
+    r.add_argument("--max-seq", type=int, default=4096)
+    r.add_argument("--temperature", type=float, default=2.0)
+    r.add_argument("--alpha-kl-task", type=float, default=0.85)
+    r.add_argument("--max-general-nll-regression", type=float, default=0.15)
+    r.add_argument("--min-cot-chars", type=int, default=120)
+    r.add_argument("--disable-cot-guard", action="store_true")
     r.add_argument("--train-all-families", action="store_true")
     r.add_argument("--download-base", action="store_true")
     r.add_argument("--build-quantize", action="store_true")

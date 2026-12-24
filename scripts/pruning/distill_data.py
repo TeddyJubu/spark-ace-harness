@@ -621,6 +621,70 @@ def build_non_overlapping_split(
     general_distill_rows = build_general_distillation_corpus()
     general_val_probes = build_held_out_general_probes()
 
+    train_fam_set = set(train_families)
+    val_fam_set = set(held_out_families)
+    if train_fam_set & val_fam_set:
+        raise ValueError(f"train_families and held_out_families overlap: {train_fam_set & val_fam_set}")
+
+    raw_train_fams = {r.get("family") for r in raw_train if r.get("family") and r.get("family") != "general_distill"}
+    is_custom_dataset = bool(raw_train_fams) and not bool(raw_train_fams & train_fam_set)
+
+    if is_custom_dataset:
+        # Custom task suite (e.g. Mac-admin CoT trajectories): strip any bundled general rows
+        # so general_distill_rows are not duplicated, and preserve strict zero-overlap validation.
+        train_task_rows = [r for r in raw_train if r.get("family") != "general_distill"]
+        if train_all_families:
+            val_task_rows = [r for r in raw_val if r.get("family") != "general_distill"]
+        else:
+            val_task_rows = [
+                r for r in raw_val
+                if r.get("family") != "general_distill" and r.get("family") not in raw_train_fams
+            ]
+        all_train = train_task_rows + general_distill_rows
+        all_val = val_task_rows + general_val_probes
+        if train_all_families:
+            leakage = check_train_val_leakage(
+                all_train,
+                all_val,
+                max_allowed_similarity=1.0,
+                near_dup_threshold=1.01,
+                require_disjoint_families=False,
+                strict=False,
+            )
+            if leakage["exact_duplicate_count"] > 0:
+                raise ValueError(
+                    f"Custom train/val split has {leakage['exact_duplicate_count']} exact duplicate assistant turns"
+                )
+            leakage["train_all_families"] = True
+            leakage["custom_dataset"] = True
+            probe_rep = check_train_val_leakage(
+                general_distill_rows,
+                general_val_probes,
+                max_allowed_similarity=0.75,
+                near_dup_threshold=0.85,
+                require_disjoint_families=True,
+                strict=True,
+            )
+            leakage["general_probe_strict_passed"] = probe_rep["passed"]
+        else:
+            leakage = check_train_val_leakage(
+                all_train,
+                all_val,
+                max_allowed_similarity=0.75,
+                near_dup_threshold=0.85,
+                require_disjoint_families=True,
+                strict=True,
+            )
+            leakage["custom_dataset"] = True
+        return {
+            "train_task_rows": train_task_rows,
+            "general_distill_rows": general_distill_rows,
+            "val_task_rows": val_task_rows,
+            "general_val_probes": general_val_probes,
+            "leakage_report": leakage,
+            "train_all_families": train_all_families,
+        }
+
     if train_all_families:
         train_task_rows = list(raw_train)
         val_task_rows = list(raw_val)
@@ -653,11 +717,6 @@ def build_non_overlapping_split(
             "leakage_report": leakage,
             "train_all_families": True,
         }
-
-    train_fam_set = set(train_families)
-    val_fam_set = set(held_out_families)
-    if train_fam_set & val_fam_set:
-        raise ValueError(f"train_families and held_out_families overlap: {train_fam_set & val_fam_set}")
 
     train_task_rows = [r for r in raw_train if r.get("family") in train_fam_set]
     val_task_rows = [r for r in raw_val if r.get("family") in val_fam_set]
@@ -742,3 +801,89 @@ def check_python_sanity_output(generated_text: str) -> dict[str, Any]:
     if undefined:
         return {"passed": False, "reason": f"undefined_name:{undefined[0]}", "code": code}
     return {"passed": True, "reason": "ok", "code": code}
+
+
+def check_cot_hygiene_output(generated_text: str, *, min_thinking_chars: int = 120) -> dict[str, Any]:
+    """Verify thinking-enabled output preserves CoT length and clean </think> boundaries.
+
+    Catches Attempt 11's failure modes: collapsed CoT (<min_thinking_chars), unclosed or leaked
+    </think> tags, <tool_call> inside thinking, empty final answer, and verbatim THINK == TEXT.
+    """
+    raw = generated_text or ""
+    if raw.lstrip().startswith("<think>"):
+        raw = raw.lstrip()[len("<think>") :]
+    close_count = raw.count("</think>")
+    if close_count == 0:
+        return {
+            "passed": False,
+            "reason": "missing_closing_think_tag",
+            "thinking_chars": len(raw.strip()),
+            "answer_chars": 0,
+            "thinking": raw.strip(),
+            "answer": "",
+        }
+    if close_count > 1:
+        return {
+            "passed": False,
+            "reason": f"leaked_extra_think_tag:{close_count}",
+            "thinking_chars": len(raw.split("</think>", 1)[0].strip()),
+            "answer_chars": len(raw.split("</think>", 1)[1].strip()),
+            "thinking": raw.split("</think>", 1)[0].strip(),
+            "answer": raw.split("</think>", 1)[1].strip(),
+        }
+    thinking_part, answer_part = raw.split("</think>", 1)
+    thinking = thinking_part.strip()
+    answer = answer_part.strip()
+    if "<think>" in answer or "</think>" in answer:
+        return {
+            "passed": False,
+            "reason": "leaked_think_tag_in_answer",
+            "thinking_chars": len(thinking),
+            "answer_chars": len(answer),
+            "thinking": thinking,
+            "answer": answer,
+        }
+    if "<tool_call>" in thinking or "</tool_call>" in thinking:
+        return {
+            "passed": False,
+            "reason": "tool_call_inside_think",
+            "thinking_chars": len(thinking),
+            "answer_chars": len(answer),
+            "thinking": thinking,
+            "answer": answer,
+        }
+    if len(thinking) < min_thinking_chars:
+        return {
+            "passed": False,
+            "reason": f"collapsed_cot:{len(thinking)}<{min_thinking_chars}",
+            "thinking_chars": len(thinking),
+            "answer_chars": len(answer),
+            "thinking": thinking,
+            "answer": answer,
+        }
+    if not answer:
+        return {
+            "passed": False,
+            "reason": "empty_answer",
+            "thinking_chars": len(thinking),
+            "answer_chars": 0,
+            "thinking": thinking,
+            "answer": answer,
+        }
+    if thinking == answer:
+        return {
+            "passed": False,
+            "reason": "think_equals_text_echo",
+            "thinking_chars": len(thinking),
+            "answer_chars": len(answer),
+            "thinking": thinking,
+            "answer": answer,
+        }
+    return {
+        "passed": True,
+        "reason": "ok",
+        "thinking_chars": len(thinking),
+        "answer_chars": len(answer),
+        "thinking": thinking,
+        "answer": answer,
+    }

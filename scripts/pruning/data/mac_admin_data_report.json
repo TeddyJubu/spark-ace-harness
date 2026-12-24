@@ -1,8 +1,8 @@
 {
-  "train_rows": 84,
+  "train_rows": 97,
   "val_rows": 44,
-  "distinct_train_prompts": 84,
-  "distinct_train_assistant_sets": 84,
+  "distinct_train_prompts": 97,
+  "distinct_train_assistant_sets": 97,
   "distinct_val_prompts": 44,
   "per_family_train_variants": {
     "archive_old_files": 5,
@@ -30,5 +30,78 @@
   ],
   "train_val_prompt_overlap": 0,
   "train_val_assistant_overlap": 0,
-  "error_fix_rows": 4
+  "personal_path_hits": 0,
+  "think_tag_leaks": 0,
+  "think_equals_text_count": 0,
+  "identical_retry_count": 0,
+  "ast_syntax_errors": 0,
+  "undefined_name_errors": 0,
+  "train_reasoning_tokens_per_turn": {
+    "count": 408,
+    "mean": 149.0,
+    "median": 122.0,
+    "min": 11,
+    "p10": 103,
+    "p90": 246,
+    "max": 494
+  },
+  "train_total_assistant_tokens_per_turn": {
+    "count": 408,
+    "mean": 246.0,
+    "median": 174.0,
+    "min": 68,
+    "p10": 146,
+    "p90": 468,
+    "max": 606
+  },
+  "error_fix_rows": 16,
+  "distilled_base_rows": 1,
+  "general_rows_in_mixed": 112,
+  "mixed_train_rows": 209,
+  "exact_spark_tokenizer_comparison": {
+    "attempt11_head": {
+      "label": "attempt11_HEAD",
+      "rows": 84,
+      "reasoning_tokens_per_turn": {
+        "turns": 340,
+        "mean": 15.1,
+        "median": 10.0,
+        "min": 8,
+        "p10": 8,
+        "p90": 31,
+        "max": 47
+      },
+      "total_assistant_tokens_per_turn": {
+        "turns": 340,
+        "mean": 96.3,
+        "median": 57.0,
+        "min": 40,
+        "p10": 49,
+        "p90": 231,
+        "max": 301
+      }
+    },
+    "attempt12_new": {
+      "label": "attempt12_new",
+      "rows": 97,
+      "reasoning_tokens_per_turn": {
+        "turns": 408,
+        "mean": 140.4,
+        "median": 109.0,
+        "min": 9,
+        "p10": 85,
+        "p90": 249,
+        "max": 608
+      },
+      "total_assistant_tokens_per_turn": {
+        "turns": 408,
+        "mean": 224.9,
+        "median": 153.0,
+        "min": 55,
+        "p10": 135,
+        "p90": 456,
+        "max": 699
+      }
+    }
+  }
 }

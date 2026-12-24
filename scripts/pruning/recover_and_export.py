@@ -31,6 +31,7 @@ try:
     from scripts.pruning.distill_data import (
         build_held_out_general_probes,
         build_non_overlapping_split,
+        check_cot_hygiene_output,
         check_python_sanity_output,
     )
     from scripts.pruning.prune_spark import (
@@ -48,6 +49,7 @@ except ImportError:
     from distill_data import (  # type: ignore[no-redef]
         build_held_out_general_probes,
         build_non_overlapping_split,
+        check_cot_hygiene_output,
         check_python_sanity_output,
     )
     from prune_spark import (  # type: ignore[no-redef]
@@ -377,12 +379,75 @@ def run_python_json_sanity_probe(model: torch.nn.Module, tokenizer: Any) -> dict
     }
 
 
+COT_HYGIENE_PROMPT = (
+    "A Python script failed with `TypeError: object of type 'NoneType' has no len()` on "
+    "`if len(cfg.get('overrides')) > 0:` while merging sorted JSON files. "
+    "Explain step by step why this fails when `'overrides'` is absent or null, how to fix it safely "
+    "without retrying the broken code, and how to verify the merged output before reporting completion."
+)
+
+
+def run_cot_hygiene_probe(
+    model: torch.nn.Module,
+    tokenizer: Any,
+    *,
+    min_thinking_chars: int = 120,
+    max_new_tokens: int = 384,
+) -> dict[str, Any]:
+    """Run a thinking-enabled greedy probe to verify CoT is not collapsed and </think> closes cleanly."""
+    device = next(model.parameters()).device
+    was_training = model.training
+    prev_cache = getattr(model.config, "use_cache", True)
+    model.eval()
+    model.config.use_cache = True
+    try:
+        messages = [
+            {"role": "system", "content": "You are a careful systems and Python assistant. Think through the root cause before answering concisely."},
+            {"role": "user", "content": COT_HYGIENE_PROMPT},
+        ]
+        prompt = tokenizer.apply_chat_template(
+            messages,
+            tokenize=False,
+            add_generation_prompt=True,
+            enable_thinking=True,
+        )
+        enc = tokenizer(prompt, return_tensors="pt").to(device)
+        with torch.no_grad():
+            out = model.generate(
+                **enc,
+                max_new_tokens=max_new_tokens,
+                do_sample=False,
+                pad_token_id=tokenizer.eos_token_id,
+            )
+        gen_ids = out[0][enc.input_ids.shape[1] :]
+        text = tokenizer.decode(gen_ids, skip_special_tokens=False)
+        for tok_str in ("<｜end▁of▁sentence｜>", "<|endoftext|>", "</s>"):
+            text = text.replace(tok_str, "")
+        res = check_cot_hygiene_output(text, min_thinking_chars=min_thinking_chars)
+        think_toks = len(tokenizer.encode(res["thinking"], add_special_tokens=False)) if res["thinking"] else 0
+        ans_toks = len(tokenizer.encode(res["answer"], add_special_tokens=False)) if res["answer"] else 0
+        return {
+            "passed": res["passed"],
+            "reason": res["reason"],
+            "thinking_chars": res["thinking_chars"],
+            "thinking_tokens": think_toks,
+            "answer_chars": res["answer_chars"],
+            "answer_tokens": ans_toks,
+            "raw_output": text[:1200],
+        }
+    finally:
+        model.config.use_cache = prev_cache
+        model.train(was_training)
+
+
 def _encode_records_list(
     records: Sequence[dict[str, Any]],
     tokenizer: Any,
     max_seq: int = 4096,
+    *,
+    include_reasoning: bool = False,
 ) -> list[dict[str, Any]]:
-    template = inject_generation_tags(tokenizer.chat_template)
+    template = inject_generation_tags(tokenizer.chat_template, include_reasoning=include_reasoning)
     encoded: list[dict[str, Any]] = []
     for rec in records:
         enc = tokenizer.apply_chat_template(
@@ -460,6 +525,9 @@ def recover_kl_distill(
     max_general_nll_regression: float = 0.15,
     train_all_families: bool = False,
     chunk_size: int = 256,
+    include_reasoning: bool | None = None,
+    enable_cot_guard: bool = True,
+    min_cot_chars: int = 120,
     seed: int = 42,
 ) -> dict[str, Any]:
     """Recover pruned model via frozen-teacher KL logit distillation with zero-overlap validation.
@@ -493,9 +561,20 @@ def recover_kl_distill(
     patch_modeling_spark_for_bnb(pruned_path / "modeling_spark.py")
 
     tok = AutoTokenizer.from_pretrained(pruned_path, trust_remote_code=True)
-    train_task_enc = _encode_records_list(split["train_task_rows"], tok, max_seq=max_seq)
+    has_task_reasoning = any(
+        bool(m.get("reasoning_content"))
+        for r in split["train_task_rows"]
+        for m in r.get("messages", [])
+        if m.get("role") == "assistant"
+    )
+    use_reasoning_mask = has_task_reasoning if include_reasoning is None else bool(include_reasoning)
+    train_task_enc = _encode_records_list(
+        split["train_task_rows"], tok, max_seq=max_seq, include_reasoning=use_reasoning_mask
+    )
     general_distill_enc = _encode_records_list(split["general_distill_rows"], tok, max_seq=max_seq)
-    val_task_enc = _encode_records_list(split["val_task_rows"], tok, max_seq=8192)
+    val_task_enc = _encode_records_list(
+        split["val_task_rows"], tok, max_seq=8192, include_reasoning=use_reasoning_mask
+    )
     val_probe_enc = _encode_records_list(split["general_val_probes"], tok, max_seq=4096)
 
     # Interleave general EN/ZH/Python/JSON sequences with disjoint-family SparkACEHarness trajectories
@@ -507,14 +586,19 @@ def recover_kl_distill(
         distill_pool.append((row, 1.0))  # Pure KL on general corpus
 
     compute_dtype = select_compute_dtype()
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    student_device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
+    teacher_device = (
+        torch.device("cuda:1")
+        if (torch.cuda.is_available() and torch.cuda.device_count() >= 2)
+        else student_device
+    )
 
-    log(f"Loading frozen teacher from {base_path} ({compute_dtype})")
+    log(f"Loading frozen teacher from {base_path} ({compute_dtype}) on {teacher_device}")
     teacher = AutoModelForCausalLM.from_pretrained(
         base_path,
         torch_dtype=compute_dtype,
         trust_remote_code=True,
-    ).to(device)
+    ).to(teacher_device)
     teacher.eval()
     teacher.config.use_cache = False
     for p in teacher.parameters():
@@ -522,17 +606,24 @@ def recover_kl_distill(
 
     base_val_tasks = compute_assistant_nll(teacher, val_task_enc)
     base_val_probes = compute_assistant_nll(teacher, val_probe_enc)
+    teacher_cot = (
+        run_cot_hygiene_probe(teacher, tok, min_thinking_chars=min_cot_chars)
+        if enable_cot_guard
+        else {"passed": True, "reason": "disabled"}
+    )
     log(
         f"Teacher baseline: unseen_tasks_nll={base_val_tasks['mean_nll']:.4f}, "
-        f"general_probes_nll={base_val_probes['mean_nll']:.4f}"
+        f"general_probes_nll={base_val_probes['mean_nll']:.4f}, "
+        f"cot_hygiene={teacher_cot.get('passed')}({teacher_cot.get('reason')}, "
+        f"think_toks={teacher_cot.get('thinking_tokens', 0)})"
     )
 
-    log(f"Loading pruned student from {pruned_path} ({compute_dtype}) + LoRA r={lora_r}")
+    log(f"Loading pruned student from {pruned_path} ({compute_dtype}) + LoRA r={lora_r} on {student_device}")
     student_base = AutoModelForCausalLM.from_pretrained(
         pruned_path,
         torch_dtype=compute_dtype,
         trust_remote_code=True,
-    ).to(device)
+    ).to(student_device)
     student_base.config.use_cache = False
     student_base.gradient_checkpointing_enable()
     student_base.enable_input_require_grads()
@@ -584,13 +675,19 @@ def recover_kl_distill(
         task_res = compute_assistant_nll(student, val_task_enc)
         probe_res = compute_assistant_nll(student, val_probe_enc)
         sanity = run_python_json_sanity_probe(student, tok)
+        cot = (
+            run_cot_hygiene_probe(student, tok, min_thinking_chars=min_cot_chars)
+            if enable_cot_guard
+            else {"passed": True, "reason": "disabled", "thinking_chars": 0, "thinking_tokens": 0}
+        )
         n_task = max(1, len(val_task_enc))
         n_probe = max(1, len(val_probe_enc))
         combined = round(
             (n_task * task_res["mean_nll"] + n_probe * probe_res["mean_nll"]) / (n_task + n_probe), 6
         )
         general_ok = probe_res["mean_nll"] <= max_allowed_general_nll
-        accepted = bool(sanity["passed"] and general_ok)
+        cot_ok = bool(cot["passed"])
+        accepted = bool(sanity["passed"] and general_ok and cot_ok)
         entry = {
             "step": step_num,
             "label": label,
@@ -599,6 +696,10 @@ def recover_kl_distill(
             "combined_nll": combined,
             "python_sanity_passed": sanity["passed"],
             "python_sanity_reason": sanity["reason"],
+            "cot_hygiene_passed": cot_ok,
+            "cot_hygiene_reason": cot["reason"],
+            "cot_thinking_chars": cot.get("thinking_chars", 0),
+            "cot_thinking_tokens": cot.get("thinking_tokens", 0),
             "general_nll_within_guard": general_ok,
             "accepted": accepted,
         }
@@ -606,9 +707,10 @@ def recover_kl_distill(
         log(
             f"[eval {label} step={step_num}] unseen_nll={task_res['mean_nll']:.4f} "
             f"general_nll={probe_res['mean_nll']:.4f} (guard<={max_allowed_general_nll:.4f}) "
-            f"combined={combined:.4f} py_sanity={sanity['passed']}({sanity['reason']})"
+            f"combined={combined:.4f} py_sanity={sanity['passed']}({sanity['reason']}) "
+            f"cot={cot_ok}({cot['reason']}, tok={cot.get('thinking_tokens', 0)})"
         )
-        if step_num > 0 and sanity["passed"] and combined < best_any_state["combined_nll"]:
+        if step_num > 0 and sanity["passed"] and cot_ok and combined < best_any_state["combined_nll"]:
             best_any_state.update(
                 combined_nll=combined,
                 step=step_num,
@@ -651,14 +753,17 @@ def recover_kl_distill(
         for row, alpha_kl in order:
             if seen_examples >= total_examples:
                 break
-            ids = torch.tensor([row["input_ids"]], dtype=torch.long, device=device)
+            ids = torch.tensor([row["input_ids"]], dtype=torch.long, device=student_device)
             labels = (
-                torch.tensor([row["labels"]], dtype=torch.long, device=device)
+                torch.tensor([row["labels"]], dtype=torch.long, device=student_device)
                 if alpha_kl < 1.0
                 else None
             )
             with torch.no_grad():
-                t_logits = teacher(input_ids=ids, use_cache=False).logits
+                t_in = ids if teacher_device == student_device else ids.to(teacher_device)
+                t_logits = teacher(input_ids=t_in, use_cache=False).logits
+                if teacher_device != student_device:
+                    t_logits = t_logits.to(student_device)
             s_logits = student(input_ids=ids, use_cache=False).logits
             loss, m = compute_distill_step_loss(
                 s_logits,
@@ -668,6 +773,7 @@ def recover_kl_distill(
                 alpha_kl=alpha_kl,
                 chunk_size=chunk_size,
             )
+            del t_logits, s_logits
             (loss / float(grad_accum)).backward()
             running_kl += m["kl_loss"]
             seen_examples += 1
@@ -756,12 +862,18 @@ def recover_kl_distill(
         "temperature": temperature,
         "alpha_kl_task": alpha_kl_task,
         "max_general_nll_regression": max_general_nll_regression,
+        "include_reasoning": use_reasoning_mask,
+        "enable_cot_guard": enable_cot_guard,
+        "min_cot_chars": min_cot_chars,
+        "student_device": str(student_device),
+        "teacher_device": str(teacher_device),
         "train_all_families": train_all_families,
         "trainable_params": trainable,
         "train_seconds": train_sec,
         "teacher_baseline": {
             "unseen_task_nll": base_val_tasks["mean_nll"],
             "general_probe_nll": base_val_probes["mean_nll"],
+            "cot_hygiene": teacher_cot,
         },
         "pre_recovery_baseline": step0,
         "best_checkpoint": best_state,
@@ -1092,7 +1204,15 @@ def evaluate_non_overlapping_val_nll(
 
     split = build_non_overlapping_split(train_data, val_data, train_all_families=train_all_families)
     tok = AutoTokenizer.from_pretrained(base_hf, trust_remote_code=True)
-    val_task_enc = _encode_records_list(split["val_task_rows"], tok, max_seq=max_seq)
+    has_task_reasoning = any(
+        bool(m.get("reasoning_content"))
+        for r in split["val_task_rows"]
+        for m in r.get("messages", [])
+        if m.get("role") == "assistant"
+    )
+    val_task_enc = _encode_records_list(
+        split["val_task_rows"], tok, max_seq=max_seq, include_reasoning=has_task_reasoning
+    )
     val_probe_enc = _encode_records_list(split["general_val_probes"], tok, max_seq=4096)
 
     def score_ckpt(path: str | Path) -> dict[str, Any]:
@@ -1106,6 +1226,7 @@ def evaluate_non_overlapping_val_nll(
         unseen = compute_assistant_nll(model, val_task_enc)
         general = compute_assistant_nll(model, val_probe_enc)
         sanity = run_python_json_sanity_probe(model, tok)
+        cot = run_cot_hygiene_probe(model, tok)
         del model
         gc.collect()
         if torch.cuda.is_available():
@@ -1119,6 +1240,7 @@ def evaluate_non_overlapping_val_nll(
                 (n_task * unseen["mean_nll"] + n_probe * general["mean_nll"]) / (n_task + n_probe), 6
             ),
             "python_sanity": sanity,
+            "cot_hygiene": cot,
         }
 
     result: dict[str, Any] = {
@@ -1423,6 +1545,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     d.add_argument("--temperature", type=float, default=2.0)
     d.add_argument("--alpha-kl-task", type=float, default=0.85)
     d.add_argument("--max-general-nll-regression", type=float, default=0.15)
+    d.add_argument("--min-cot-chars", type=int, default=120)
+    d.add_argument("--disable-cot-guard", action="store_true")
     d.add_argument("--train-all-families", action="store_true")
     d.add_argument("--seed", type=int, default=42)
 
@@ -1498,6 +1622,8 @@ def main(argv: Sequence[str] | None = None) -> None:
             alpha_kl_task=args.alpha_kl_task,
             max_general_nll_regression=args.max_general_nll_regression,
             train_all_families=args.train_all_families,
+            enable_cot_guard=not args.disable_cot_guard,
+            min_cot_chars=args.min_cot_chars,
             seed=args.seed,
         )
         print(json.dumps(meta, indent=2), flush=True)

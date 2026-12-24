@@ -996,17 +996,17 @@ def test_python_runtime_health_gate_and_docx_coverage():
         assert "teddyburtonburger" not in text
     assert "/home/user" in (data_dir / "train_real_sft.jsonl").read_text(encoding="utf-8")
 
-    # Mac admin synthetic SFT data: 20 families (4 held out), 84 train (4 error-fix), 44 val, 196 mixed.
+    # Mac admin synthetic SFT data: 20 families (4 held out), >=96 CoT train (16 error-fix + distilled base), 44 val, +112 mixed.
     mac_train = data_dir / "train_mac_admin_sft.jsonl"
     mac_val = data_dir / "val_mac_admin_sft.jsonl"
     mac_mixed = data_dir / "train_mac_admin_mixed_sft.jsonl"
     assert mac_train.is_file() and mac_val.is_file() and mac_mixed.is_file()
     rows = [json.loads(l) for l in mac_train.read_text(encoding="utf-8").splitlines() if l.strip()]
     vrows = [json.loads(l) for l in mac_val.read_text(encoding="utf-8").splitlines() if l.strip()]
-    assert len(rows) == 84 and len({r["family"] for r in rows}) == 16
-    assert sum(r["id"].endswith("-errorfix") for r in rows) == 4
+    assert len(rows) >= 96 and len({r["family"] for r in rows}) == 16
+    assert sum(r["id"].endswith("-errorfix") for r in rows) == 16
     assert len(vrows) == 44
-    assert len([l for l in mac_mixed.read_text(encoding="utf-8").splitlines() if l.strip()]) == 196
+    assert len([l for l in mac_mixed.read_text(encoding="utf-8").splitlines() if l.strip()]) == len(rows) + 112
 
     def _asig(rec):
         return "\n".join(
@@ -1021,10 +1021,10 @@ def test_python_runtime_health_gate_and_docx_coverage():
 
     train_prompts = {r["prompt"] for r in rows}
     val_prompts = {r["prompt"] for r in vrows}
-    assert len(train_prompts) == 84 and len(val_prompts) == 44
+    assert len(train_prompts) == len(rows) and len(val_prompts) == 44
     assert train_prompts.isdisjoint(val_prompts)
     assert {_asig(r) for r in rows}.isdisjoint({_asig(r) for r in vrows})
-    assert len({_asig(r) for r in rows}) == 84
+    assert len({_asig(r) for r in rows}) == len(rows)
     per_fam = Counter(r["family"] for r in rows if not r["id"].endswith("-errorfix"))
     assert min(per_fam.values()) >= 5
     held_out = {r["family"] for r in vrows} - {r["family"] for r in rows}
@@ -1537,6 +1537,266 @@ def test_colab_bench_libcuda_fallback_and_trace_dir_passthrough(tmp_path, monkey
     assert parsed.trace_dir == str(tmp_path / "tr")
     cb_src = (Path(__file__).resolve().parent / "colab_bench.py").read_text(encoding="utf-8")
     assert '"--trace-dir"' in cb_src
+
+
+def test_cot_hygiene_guard_and_custom_kl_split_and_colab_runner_flags(tmp_path):
+    from scripts.pruning import colab_runner as cr
+    from scripts.pruning.distill_data import build_non_overlapping_split, check_cot_hygiene_output
+
+    # 1) CoT hygiene guard catches all Attempt 11 failure modes and accepts clean CoT.
+    good_think = (
+        "Let me diagnose why len(cfg.get('overrides')) raises TypeError. When the key 'overrides' is "
+        "missing or mapped to null, dict.get returns None, and calling len(None) fails. Instead of "
+        "retrying the same script, I should default to an empty list via (cfg.get('overrides') or []) "
+        "and verify the merged JSON file before reporting."
+    )
+    ok_res = check_cot_hygiene_output(f"{good_think}\n</think>\nUse `(cfg.get('overrides') or [])` and verify output.")
+    assert ok_res["passed"] is True, ok_res
+
+    bad_collapsed = check_cot_hygiene_output("I will fix it.\n</think>\nFixed.")
+    assert bad_collapsed["passed"] is False and bad_collapsed["reason"].startswith("collapsed_cot:")
+
+    bad_unclosed = check_cot_hygiene_output(good_think + " still thinking without closing tag")
+    assert bad_unclosed["passed"] is False and bad_unclosed["reason"] == "missing_closing_think_tag"
+
+    bad_leak = check_cot_hygiene_output(f"{good_think}\n</think>\nAnswer </think> leaked")
+    assert bad_leak["passed"] is False and bad_leak["reason"].startswith("leaked_extra_think_tag:")
+
+    bad_tool_in_think = check_cot_hygiene_output(f"{good_think} <tool_call>bash</tool_call>\n</think>\nDone.")
+    assert bad_tool_in_think["passed"] is False and bad_tool_in_think["reason"] == "tool_call_inside_think"
+
+    bad_echo = check_cot_hygiene_output(f"{good_think}\n</think>\n{good_think}")
+    assert bad_echo["passed"] is False and bad_echo["reason"] == "think_equals_text_echo"
+
+    # 2) build_non_overlapping_split supports custom Mac-admin datasets without losing rows or duplicating general rows.
+    tr_path = tmp_path / "train_mac.jsonl"
+    va_path = tmp_path / "val_mac.jsonl"
+    tr_rows = [
+        {
+            "id": "mac-csv_cleanup-100",
+            "family": "csv_cleanup",
+            "split": "train",
+            "messages": [
+                {"role": "system", "content": "sys"},
+                {"role": "user", "content": "clean inputs/a.csv"},
+                {
+                    "role": "assistant",
+                    "reasoning_content": "Inspect inputs/a.csv, normalize emails, and deduplicate.",
+                    "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "bash", "arguments": {"command": "head -n 5 inputs/a.csv"}}}],
+                    "content": "Deduplicated 7 CSV rows into 6 lowercase unique email records in output/cleaned.csv and wrote output/counts.json.",
+                },
+            ],
+        },
+        {
+            "id": "distill-dup-check",
+            "family": "general_distill",
+            "split": "train_distill",
+            "messages": [
+                {"role": "system", "content": "sys"},
+                {"role": "user", "content": "general q"},
+                {"role": "assistant", "content": "general a"},
+            ],
+        },
+    ]
+    va_rows = [
+        {
+            "id": "mac-csv_cleanup-300",
+            "family": "csv_cleanup",
+            "split": "val",
+            "messages": [
+                {"role": "system", "content": "sys"},
+                {"role": "user", "content": "clean inputs/other_contacts.csv"},
+                {
+                    "role": "assistant",
+                    "reasoning_content": "Check contacts headers and lowercase email deduplication.",
+                    "content": "Normalized inputs/other_contacts.csv into output/deduped.csv with 5 unique addresses.",
+                },
+            ],
+        },
+        {
+            "id": "mac-plist_audit-400",
+            "family": "plist_audit",
+            "split": "val",
+            "messages": [
+                {"role": "system", "content": "sys"},
+                {"role": "user", "content": "parse plists in inputs/agents"},
+                {
+                    "role": "assistant",
+                    "reasoning_content": "Parse XML LaunchAgent property lists using Python plistlib.",
+                    "tool_calls": [{"id": "c9", "type": "function", "function": {"name": "bash", "arguments": {"command": "python3 -c 'import plistlib; print(1)'"}}}],
+                    "content": "Parsed 3 LaunchAgent property lists from inputs/agents and wrote label and ProgramArguments metadata to output/agents.json.",
+                },
+            ],
+        },
+    ]
+    tr_path.write_text("".join(json.dumps(r) + "\n" for r in tr_rows), encoding="utf-8")
+    va_path.write_text("".join(json.dumps(r) + "\n" for r in va_rows), encoding="utf-8")
+
+    split_strict = build_non_overlapping_split(tr_path, va_path, train_all_families=False)
+    assert len(split_strict["train_task_rows"]) == 1
+    assert [r["family"] for r in split_strict["val_task_rows"]] == ["plist_audit"]
+    assert split_strict["leakage_report"]["passed"] is True
+    assert split_strict["leakage_report"]["custom_dataset"] is True
+
+    split_all = build_non_overlapping_split(tr_path, va_path, train_all_families=True)
+    assert len(split_all["train_task_rows"]) == 1
+    assert len(split_all["val_task_rows"]) == 2
+    assert split_all["leakage_report"]["exact_duplicate_count"] == 0
+    assert split_all["leakage_report"]["general_probe_strict_passed"] is True
+
+    # 3) colab_runner passes --train-data/--val-data and Attempt 12 SFT+KL flags to recover_kl_distill.
+    parsed = cr.build_parser().parse_args([
+        "run",
+        "--work-dir", str(tmp_path / "work"),
+        "--mode", "kl_distill",
+        "--train-data", str(tr_path),
+        "--val-data", str(va_path),
+        "--alpha-kl-task", "0.80",
+        "--min-cot-chars", "140",
+        "--llama-quantize", "/tmp/llama-quantize",
+    ])
+    assert parsed.mode == "kl_distill"
+    assert parsed.alpha_kl_task == 0.80
+    assert parsed.min_cot_chars == 140
+    assert parsed.llama_quantize == "/tmp/llama-quantize"
+    cr_src = (Path(__file__).resolve().parent / "colab_runner.py").read_text(encoding="utf-8")
+    assert 'train_data=paths["train_recovery"]' in cr_src
+    assert 'val_data=paths["val_recovery"]' in cr_src
+
+
+def test_mac_admin_prompt_contracts_fail_old_and_pass_fixed(tmp_path):
+    import random as _random
+
+    from scripts.pruning import bench_mac_admin as bma
+    from scripts.pruning import build_mac_admin_sft as bms
+
+    # 1) Regression: exact old underspecified prompts from commit 146c8d5 / TRACE_AUDIT_REPORT.md MUST fail.
+    old_underspecified_prompts = {
+        "organize_downloads": (
+            "Sort the files in inputs/inbox_332x by type: copy them into output/by_type/documents, images, "
+            "archives, code, media, or other, and write output/index.json mapping each source path to its destination. Never modify inputs/."
+        ),
+        "csv_cleanup": (
+            "Deduplicate inputs/leads.csv by lowercased email keeping first occurrence, sort by email, and save "
+            "output/cleaned.csv and row-count JSON output/counts.json. Never modify inputs/."
+        ),
+        "json_merge": (
+            "Combine the JSON files in inputs/conf_wivn (sorted, later wins) into output/merged_pg2.json, and "
+            "record conflicting overrides in output/conflicts_7f0.json. Never modify inputs/."
+        ),
+        "search_content": (
+            "Find every line with FIXME under inputs/texts_56 and save structured JSON matches to output/hits.json. Never modify inputs/."
+        ),
+        "log_rotation": (
+            "Split inputs/logs/app.log so the newest 60 lines go to output/app.log and older lines to output/app.log.1; "
+            "save counts as JSON in output/rotate_report.json. Never modify inputs/."
+        ),
+        "broken_symlink_audit": (
+            "Audit symlinks under inputs/links and save every dangling/broken link path as sorted JSON in output/broken_symlinks.json. Never modify inputs/."
+        ),
+        "large_files_report": (
+            "List files in inputs/tree of size >= 500000 bytes in output/large_files.md as Markdown bullets sorted largest first. Never modify inputs/."
+        ),
+        "disk_usage_report": (
+            "Measure each direct subfolder of inputs/data recursively and list them largest-first in output/usage_abc.md as Markdown bullets. Never modify inputs/."
+        ),
+        "permissions_audit": (
+            "Report executable and world-writable flags for every file in inputs/scripts as JSON in output/permissions.json. Never modify inputs/."
+        ),
+        "archive_old_files": (
+            "Archive old files from inputs/oldfiles older than 2026-01-01: copy them to output/archive/ and save a JSON manifest to output/archive_manifest.json. Never modify inputs/."
+        ),
+        "zip_backup": (
+            "Zip inputs/notes into output/notes_backup.zip and save a SHA-256 checksum map as output/checksums.json. Never modify inputs/."
+        ),
+        "plist_audit": (
+            "Summarize the LaunchAgent plists in inputs/LaunchAgents as JSON in output/plist_summary.json with file, label and program keys. Never modify inputs/."
+        ),
+        "system_info_report": (
+            "Write output/system_info_abc.md containing a short Mac system report covering OS, Architecture, Memory using safe read-only commands."
+        ),
+    }
+    for fam, old_prompt in old_underspecified_prompts.items():
+        missing = bms.check_prompt_contract(fam, old_prompt)
+        assert missing, f"Old underspecified prompt for {fam} should fail contract check!"
+
+    # 2) Every prompt variant (0 and 1) of ALL 20 builders must pass check_prompt_contract.
+    for fam, builder in bms.BUILDERS.items():
+        seen_prompts: set[str] = set()
+        for seed in range(1, 20):
+            ws = tmp_path / f"{fam}_{seed}"
+            (ws / "inputs").mkdir(parents=True)
+            (ws / "output").mkdir(parents=True)
+            task = builder(ws, _random.Random(seed))
+            missing = bms.check_prompt_contract(fam, task["prompt"])
+            assert missing == [], f"{fam} seed={seed} missing contract phrases: {missing}\nprompt={task['prompt']}"
+            seen_prompts.add(task["prompt"].split("inputs/")[0])
+        assert len(seen_prompts) >= 1
+
+    # 3) All 12 benchmark specs in bench_mac_admin.py pass contract check and build valid expected outputs.
+    for fam, seed in bma.BENCH_SPECS:
+        spec = bma.build_task(fam, seed)
+        try:
+            body = spec["prompt"].split("\n", 1)[1]
+            missing = bms.check_prompt_contract(fam, body)
+            assert missing == [], f"BENCH_SPEC {fam}-{seed} missing contract phrases: {missing}"
+            assert spec["expected"], f"BENCH_SPEC {fam}-{seed} produced no expected outputs"
+        finally:
+            shutil.rmtree(spec["ref_root"], ignore_errors=True)
+
+
+def test_attempt12_mac_admin_dataset_hygiene_and_cot_stats():
+    from scripts.pruning import build_mac_admin_sft as bms
+    from scripts.pruning.distill_data import build_non_overlapping_split
+
+    data_dir = Path(__file__).resolve().parent / "data"
+    train_path = data_dir / "train_mac_admin_sft.jsonl"
+    val_path = data_dir / "val_mac_admin_sft.jsonl"
+    mixed_path = data_dir / "train_mac_admin_mixed_sft.jsonl"
+    report_path = data_dir / "mac_admin_data_report.json"
+
+    train = [json.loads(l) for l in train_path.read_text(encoding="utf-8").splitlines() if l.strip()]
+    val = [json.loads(l) for l in val_path.read_text(encoding="utf-8").splitlines() if l.strip()]
+    mixed = [json.loads(l) for l in mixed_path.read_text(encoding="utf-8").splitlines() if l.strip()]
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+
+    trained_families = [f for f in bms.BUILDERS if f not in bms.HELD_OUT_FAMILIES]
+    checked = bms.validate_split(train, val, trained_families)
+    assert checked["train_val_prompt_overlap"] == 0
+    assert checked["train_val_assistant_overlap"] == 0
+    assert checked["personal_path_hits"] == 0
+    assert checked["think_tag_leaks"] == 0
+    assert checked["think_equals_text_count"] == 0
+    assert checked["identical_retry_count"] == 0
+    assert checked["ast_syntax_errors"] == 0
+    assert checked["undefined_name_errors"] == 0
+
+    # CoT must not be collapsed (Attempt 11 had mean 15.1 / median 10.0 reasoning tokens).
+    assert checked["train_reasoning_tokens_per_turn"]["mean"] >= 100.0
+    assert checked["train_reasoning_tokens_per_turn"]["median"] >= 90.0
+    assert checked["train_total_assistant_tokens_per_turn"]["mean"] >= 200.0
+
+    # Realistic error-fix coverage across all 16 trained families + clean distilled Base trace(s).
+    err_rows = [r for r in train if r["id"].endswith("-errorfix")]
+    assert len(err_rows) == len(trained_families)
+    distilled_rows = [r for r in train if r.get("source") == "distilled_base_m5"]
+    assert len(distilled_rows) >= 1
+    for dr in distilled_rows:
+        assert dr["family"] not in bms.HELD_OUT_FAMILIES
+        assert int(dr["id"].rsplit("-", 1)[-1]) < 300
+
+    # Balanced mix with 112 general rows and zero-leakage compatibility with KL distillation split.
+    assert len(mixed) == len(train) + 112
+    assert report["train_rows"] == len(train)
+    assert report["val_rows"] == len(val)
+    split_strict = build_non_overlapping_split(train_path, val_path, train_all_families=False)
+    assert split_strict["leakage_report"]["passed"] is True
+    assert len(split_strict["val_task_rows"]) == 12
+    split_all = build_non_overlapping_split(train_path, val_path, train_all_families=True)
+    assert split_all["leakage_report"]["exact_duplicate_count"] == 0
+    assert split_all["leakage_report"]["general_probe_strict_passed"] is True
+
+
 
 
 

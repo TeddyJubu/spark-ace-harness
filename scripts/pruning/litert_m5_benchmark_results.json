@@ -1,0 +1,574 @@
+{
+  "date": "2026-12-24",
+  "branch": "exp/deep-model-pruning",
+  "spend_usd": 0.0,
+  "environment": {
+    "hardware": "Apple M5 (Mac17,3, 4P+6E cores, 16 GiB unified memory, arm64)",
+    "macos": "27.4 (Build 26D5036l)",
+    "xcode": "Xcode 27.0 (Build 27A266a)",
+    "xcode_select": "/Applications/Xcode.app/Contents/Developer",
+    "coreai_framework_present": true,
+    "coreai_build_present": false,
+    "metal_toolchain_status": "Build 27A266a, Status: uninstalled (xcrun -f coreai-build fails)",
+    "system_python": "3.15.3 (Homebrew; no ai-edge-litert cp315 wheel)",
+    "bench_venvs": {
+      "venv_py313": "CPython 3.13.18 (isolated in /tmp/litert-m5-bench/venv)",
+      "venv_py314": "CPython 3.14.11 (isolated in /tmp/litert-m5-bench/venv314)"
+    },
+    "packages": {
+      "ai-edge-litert": "2.5.0",
+      "ai-edge-litert-sdk-apple-coreai": "2.5.0",
+      "coreai-core": "1.0.0",
+      "litert-lm": "0.21.0",
+      "litert-lm-api": "0.21.0",
+      "litert-lm-builder": "0.21.0",
+      "litert-torch_latest_pypi": "0.12.0 (inspected wheel read-only)",
+      "llama-server": "1.2.0 (build 13368, commit 7b923e60a, /opt/homebrew/bin/llama-server)"
+    }
+  },
+  "apple_coreai_ane_probe": {
+    "coreai_available_compute_units": [
+      "Neural Engine",
+      "CPU",
+      "GPU"
+    ],
+    "dispatch_lib_loaded": "libLiteRtDispatch_AppleCoreAI.dylib (977,824 B)",
+    "py313_aot_bug": "TypeError: type 'memoryview' is not subscriptable at ai_edge_litert/aot/vendors/apple_coreai/core/compiler.py:102",
+    "py314_portable_aot_and_ane_smoke": {
+      "status": "succeeded",
+      "target": "Apple_APPLE_SILICON (portable .aimodel, no coreai-build needed)",
+      "delegated_nodes": "1/1 to NpuAccelerator (hardware_type=4, AppleCoreAiComputeUnit.NEURAL_ENGINE)",
+      "max_err": 0.0,
+      "first_run_ms": 3442.97
+    },
+    "spark_llm_npu_status": "NOT SUPPORTED: litert-lm --backend npu on Spark-X2.5-1.7B_int4.litertlm logs 'NPU backend requested, but TF_LITE_AUX is not packaged in the model. Using the generic LiteRT compiler-plugin path.' and silently falls back 100% to TfLiteXNNPackDelegate (CPU)."
+  },
+  "huggingface_litert_community_models": {
+    "litert-community/Spark-X2.5-1.7B": {
+      "files": [
+        {
+          "name": "Spark-X2.5-1.7B_int4.litertlm",
+          "size_mib": 1205.7,
+          "quant": "int4 blockwise-32 + OCTAV linears, externalized int8 embedder (CPU)"
+        },
+        {
+          "name": "Spark-X2.5-1.7B_int8.litertlm",
+          "size_mib": 1750.7,
+          "quant": "dynamic per-channel int8 linears + embedding"
+        }
+      ],
+      "max_context_tokens": 4096,
+      "is_dynamic_context": false,
+      "supports_function_call": false,
+      "text_backends": [
+        "CPU",
+        "GPU"
+      ],
+      "npu_file_available": false
+    },
+    "litert-community/Spark-X2.6-1.7B_bonus_found": {
+      "files": [
+        {
+          "name": "Spark-X2.6-1.7B_int4-mlp.litertlm",
+          "size_mib": 1626.9
+        },
+        {
+          "name": "Spark-X2.6-1.7B_int8.litertlm",
+          "size_mib": 1750.7
+        }
+      ],
+      "max_context_tokens": 4096,
+      "text_backends": [
+        "CPU",
+        "GPU"
+      ],
+      "tool_calling_templates": false
+    }
+  },
+  "benchmark_protocol": {
+    "short_prompt_chars": 175,
+    "long_prompt_chars": 5309,
+    "max_output_tokens": 256,
+    "warmup_runs": 1,
+    "timed_runs": 3,
+    "temperature": 0.0,
+    "thinking": false,
+    "short_prompt_tokens": 64,
+    "long_prompt_tokens": 1752,
+    "comparability_note": "Spark-X2.5-1.7B (LiteRT) and Spark-X2.6-1.7B (llama.cpp) share the spark2_5 1.71B architecture (28L, H=2048, FFN=6656, 8Q/2KV head_dim=256, 3:1 SWA-512, 131,072 vocab) but differ in post-training weights and embedding quantization; speed/RAM is apples-to-apples while task accuracy is not.",
+    "litert_gpu_cold_cache_throttled_observation": {
+      "note": "First LiteRT-LM GPU run (cold WebGPU shader compile immediately after 4 back-to-back llama.cpp Metal runs) had higher RSS and lower throughput than the warm-cache cooled-M5 run recorded in results.",
+      "init_s": 6.579,
+      "peak_rss_mib": 1191.5,
+      "peak_footprint_mib": 1155.8,
+      "short_decode_median_tps": 67.17,
+      "long_prefill_median_tps": 473.08,
+      "long_decode_median_tps": 53.12
+    },
+    "gguf_tensor_notes": {
+      "base_Q4_K_M": "ffn=6656, 227 tensors: untied token_embd=BF16, output.weight=Q8_0, attn_output=Q8_0, attn_qkv/ffn_down=Q6_K, ffn_gate/up=Q4_K",
+      "pruned_ffn5632_Q4_K_M": "ffn=5632, 226 tensors: tied token_embd/output=Q6_K, attn_output=Q4_K, attn_qkv/ffn_down=Q6_K, ffn_gate/up=Q4_K (Q6_K 131k-vocab lm_head matvec on Metal explains slower tok/s despite smaller file/RSS)"
+    }
+  },
+  "benchmark_results": [
+    {
+      "label": "llama_cpp_metal_base_4k",
+      "engine": "llama.cpp",
+      "backend": "metal",
+      "model_file": "Spark-X2.6-1.7B-Q4_K_M.gguf",
+      "file_size_mib": 1686.8,
+      "ctx_size": 4096,
+      "init_s": 1.246,
+      "peak_rss_mib": 1862.6,
+      "peak_footprint_mib": 282.7,
+      "prompts": {
+        "short": {
+          "prompt_tokens": 64,
+          "output_tokens": 256,
+          "coherent": true,
+          "ttft_s": {
+            "median": 0.11,
+            "mean": 0.111,
+            "min": 0.108,
+            "max": 0.113
+          },
+          "wall_ttft_s": {
+            "median": 0.11,
+            "mean": 0.111,
+            "min": 0.108,
+            "max": 0.113
+          },
+          "prefill_tps": {
+            "median": 590.32,
+            "mean": 586.22,
+            "min": 569.34,
+            "max": 599.0
+          },
+          "decode_tps": {
+            "median": 79.63,
+            "mean": 79.407,
+            "min": 78.63,
+            "max": 79.96
+          },
+          "sample_output_prefix": "1. **Inspect the system thoroughly** to identify all Python virtualenvs and Git branches before any changes.  \n2. **Create a backup plan** b"
+        },
+        "long": {
+          "prompt_tokens": 1752,
+          "output_tokens": 256,
+          "coherent": true,
+          "ttft_s": {
+            "median": 0.919,
+            "mean": 0.922,
+            "min": 0.905,
+            "max": 0.942
+          },
+          "wall_ttft_s": {
+            "median": 0.919,
+            "mean": 0.922,
+            "min": 0.905,
+            "max": 0.942
+          },
+          "prefill_tps": {
+            "median": 1923.54,
+            "mean": 1919.91,
+            "min": 1888.54,
+            "max": 1947.65
+          },
+          "decode_tps": {
+            "median": 76.46,
+            "mean": 75.43,
+            "min": 72.84,
+            "max": 76.99
+          },
+          "sample_output_prefix": "# Quarterly Local Workstation Audit Log \u2014 Remediation Checklist (FY26 Q4, Apple Silicon Fleet)\n\n**1. Security: Verify isolated scratch venv "
+        }
+      }
+    },
+    {
+      "label": "llama_cpp_metal_base_32k",
+      "engine": "llama.cpp",
+      "backend": "metal",
+      "model_file": "Spark-X2.6-1.7B-Q4_K_M.gguf",
+      "file_size_mib": 1686.8,
+      "ctx_size": 32768,
+      "init_s": 1.025,
+      "peak_rss_mib": 2265.9,
+      "peak_footprint_mib": 676.9,
+      "prompts": {
+        "short": {
+          "prompt_tokens": 64,
+          "output_tokens": 256,
+          "coherent": true,
+          "ttft_s": {
+            "median": 0.112,
+            "mean": 0.117,
+            "min": 0.111,
+            "max": 0.128
+          },
+          "wall_ttft_s": {
+            "median": 0.112,
+            "mean": 0.117,
+            "min": 0.111,
+            "max": 0.128
+          },
+          "prefill_tps": {
+            "median": 578.95,
+            "mean": 561.543,
+            "min": 518.27,
+            "max": 587.41
+          },
+          "decode_tps": {
+            "median": 73.11,
+            "mean": 71.603,
+            "min": 67.36,
+            "max": 74.34
+          },
+          "sample_output_prefix": "1. **Inspect the system thoroughly** to identify all Python virtualenvs and Git branches before any changes.  \n2. **Create a backup plan** b"
+        },
+        "long": {
+          "prompt_tokens": 1752,
+          "output_tokens": 256,
+          "coherent": true,
+          "ttft_s": {
+            "median": 0.965,
+            "mean": 1.003,
+            "min": 0.961,
+            "max": 1.083
+          },
+          "wall_ttft_s": {
+            "median": 0.965,
+            "mean": 1.003,
+            "min": 0.961,
+            "max": 1.083
+          },
+          "prefill_tps": {
+            "median": 1831.81,
+            "mean": 1766.903,
+            "min": 1624.73,
+            "max": 1844.17
+          },
+          "decode_tps": {
+            "median": 68.53,
+            "mean": 70.923,
+            "min": 66.95,
+            "max": 77.29
+          },
+          "sample_output_prefix": "# Quarterly Local Workstation Audit Log \u2014 Remediation Checklist (FY26 Q4, Apple Silicon Fleet)\n\n**1. Security: Verify isolated scratch venv "
+        }
+      }
+    },
+    {
+      "label": "llama_cpp_metal_pruned_ffn5632_4k",
+      "engine": "llama.cpp",
+      "backend": "metal",
+      "model_file": "pruned-Q4_K_M.gguf",
+      "file_size_mib": 954.4,
+      "ctx_size": 4096,
+      "init_s": 1.04,
+      "peak_rss_mib": 1156.5,
+      "peak_footprint_mib": 283.8,
+      "prompts": {
+        "short": {
+          "prompt_tokens": 64,
+          "output_tokens": 256,
+          "coherent": true,
+          "ttft_s": {
+            "median": 0.176,
+            "mean": 0.18,
+            "min": 0.147,
+            "max": 0.216
+          },
+          "wall_ttft_s": {
+            "median": 0.176,
+            "mean": 0.18,
+            "min": 0.147,
+            "max": 0.216
+          },
+          "prefill_tps": {
+            "median": 372.81,
+            "mean": 373.103,
+            "min": 298.14,
+            "max": 448.36
+          },
+          "decode_tps": {
+            "median": 63.47,
+            "mean": 63.763,
+            "min": 60.34,
+            "max": 67.48
+          },
+          "sample_output_prefix": "1. Back up the entire macOS system to a separate volume before starting any changes.\n2. Create a fresh `python3 -m venv --env-name venv` dir"
+        },
+        "long": {
+          "prompt_tokens": 1752,
+          "output_tokens": 256,
+          "coherent": true,
+          "ttft_s": {
+            "median": 1.468,
+            "mean": 1.461,
+            "min": 1.277,
+            "max": 1.639
+          },
+          "wall_ttft_s": {
+            "median": 1.468,
+            "mean": 1.461,
+            "min": 1.277,
+            "max": 1.639
+          },
+          "prefill_tps": {
+            "median": 1203.2,
+            "mean": 1222.003,
+            "min": 1082.42,
+            "max": 1380.39
+          },
+          "decode_tps": {
+            "median": 57.28,
+            "mean": 59.697,
+            "min": 55.06,
+            "max": 66.75
+          },
+          "sample_output_prefix": "1. Run `git status --porcelain` and `git diff --stat` on each host to confirm clean working tree before archiving.\n2. Check `python3 -m venv"
+        }
+      }
+    },
+    {
+      "label": "llama_cpp_metal_pruned_ffn5632_32k",
+      "engine": "llama.cpp",
+      "backend": "metal",
+      "model_file": "pruned-Q4_K_M.gguf",
+      "file_size_mib": 954.4,
+      "ctx_size": 32768,
+      "init_s": 0.617,
+      "peak_rss_mib": 1611.9,
+      "peak_footprint_mib": 678.0,
+      "prompts": {
+        "short": {
+          "prompt_tokens": 64,
+          "output_tokens": 256,
+          "coherent": true,
+          "ttft_s": {
+            "median": 0.153,
+            "mean": 0.156,
+            "min": 0.149,
+            "max": 0.167
+          },
+          "wall_ttft_s": {
+            "median": 0.153,
+            "mean": 0.156,
+            "min": 0.149,
+            "max": 0.167
+          },
+          "prefill_tps": {
+            "median": 422.24,
+            "mean": 414.83,
+            "min": 387.6,
+            "max": 434.65
+          },
+          "decode_tps": {
+            "median": 63.11,
+            "mean": 58.42,
+            "min": 48.91,
+            "max": 63.24
+          },
+          "sample_output_prefix": "1. Back up the entire macOS system to a separate volume before starting any changes.\n2. Create a fresh `python3 -m venv --env-name venv` dir"
+        },
+        "long": {
+          "prompt_tokens": 1752,
+          "output_tokens": 256,
+          "coherent": true,
+          "ttft_s": {
+            "median": 1.774,
+            "mean": 1.753,
+            "min": 1.671,
+            "max": 1.813
+          },
+          "wall_ttft_s": {
+            "median": 1.774,
+            "mean": 1.753,
+            "min": 1.671,
+            "max": 1.813
+          },
+          "prefill_tps": {
+            "median": 1023.14,
+            "mean": 1024.613,
+            "min": 997.08,
+            "max": 1053.62
+          },
+          "decode_tps": {
+            "median": 50.55,
+            "mean": 49.52,
+            "min": 42.25,
+            "max": 55.76
+          },
+          "sample_output_prefix": "1. Run `git status --porcelain` and `git diff --stat` on each host to confirm clean working tree before archiving.\n2. Check `python3 -m venv"
+        }
+      }
+    },
+    {
+      "label": "litert_lm_gpu_spark25_int4_4k",
+      "engine": "litert-lm",
+      "backend": "gpu",
+      "model_file": "Spark-X2.5-1.7B_int4.litertlm",
+      "file_size_mib": 1205.7,
+      "ctx_size": 4096,
+      "init_s": 0.717,
+      "peak_rss_mib": 775.4,
+      "peak_footprint_mib": 1015.1,
+      "prompts": {
+        "short": {
+          "prompt_tokens": 64,
+          "output_tokens": 256,
+          "coherent": true,
+          "ttft_s": {
+            "median": 0.118,
+            "mean": 0.117,
+            "min": 0.111,
+            "max": 0.12
+          },
+          "wall_ttft_s": {
+            "median": 0.13,
+            "mean": 0.128,
+            "min": 0.122,
+            "max": 0.132
+          },
+          "prefill_tps": {
+            "median": 595.78,
+            "mean": 605.457,
+            "min": 585.92,
+            "max": 634.67
+          },
+          "decode_tps": {
+            "median": 92.36,
+            "mean": 92.783,
+            "min": 91.51,
+            "max": 94.48
+          },
+          "sample_output_prefix": "1. Verify the current Python virtualenvs and Git branches are intact by running `python -c \"import sys; print(sys.version)\"` and `git status"
+        },
+        "long": {
+          "prompt_tokens": 1752,
+          "output_tokens": 256,
+          "coherent": true,
+          "ttft_s": {
+            "median": 2.667,
+            "mean": 2.667,
+            "min": 2.64,
+            "max": 2.695
+          },
+          "wall_ttft_s": {
+            "median": 2.685,
+            "mean": 2.684,
+            "min": 2.655,
+            "max": 2.712
+          },
+          "prefill_tps": {
+            "median": 659.76,
+            "mean": 659.73,
+            "min": 652.87,
+            "max": 666.56
+          },
+          "decode_tps": {
+            "median": 85.76,
+            "mean": 85.897,
+            "min": 85.53,
+            "max": 86.4
+          },
+          "sample_output_prefix": "1 | Security: Confirm all workstations are scanned for unauthorized inference servers on localhost ports and that all remediation flags are "
+        }
+      }
+    },
+    {
+      "label": "litert_lm_cpu_spark25_int4_4k",
+      "engine": "litert-lm",
+      "backend": "cpu",
+      "model_file": "Spark-X2.5-1.7B_int4.litertlm",
+      "file_size_mib": 1205.7,
+      "ctx_size": 4096,
+      "init_s": 2.345,
+      "peak_rss_mib": 1914.7,
+      "peak_footprint_mib": 1112.6,
+      "prompts": {
+        "short": {
+          "prompt_tokens": 64,
+          "output_tokens": 256,
+          "coherent": true,
+          "ttft_s": {
+            "median": 0.385,
+            "mean": 0.408,
+            "min": 0.376,
+            "max": 0.462
+          },
+          "wall_ttft_s": {
+            "median": 0.412,
+            "mean": 0.439,
+            "min": 0.406,
+            "max": 0.498
+          },
+          "prefill_tps": {
+            "median": 181.77,
+            "mean": 172.733,
+            "min": 151.42,
+            "max": 185.01
+          },
+          "decode_tps": {
+            "median": 30.12,
+            "mean": 29.533,
+            "min": 25.71,
+            "max": 32.77
+          },
+          "sample_output_prefix": "1. Verify the current Python virtualenv and Git branch with `python -c \"import venv; print(venv.__version__)\"` and `git status`, ensuring bo"
+        },
+        "long": {
+          "prompt_tokens": 1752,
+          "output_tokens": 256,
+          "coherent": true,
+          "ttft_s": {
+            "median": 11.504,
+            "mean": 11.945,
+            "min": 11.014,
+            "max": 13.317
+          },
+          "wall_ttft_s": {
+            "median": 11.586,
+            "mean": 12.127,
+            "min": 11.074,
+            "max": 13.719
+          },
+          "prefill_tps": {
+            "median": 152.93,
+            "mean": 148.22,
+            "min": 132.03,
+            "max": 159.7
+          },
+          "decode_tps": {
+            "median": 21.42,
+            "mean": 21.847,
+            "min": 21.0,
+            "max": 23.12
+          },
+          "sample_output_prefix": "1 | Security: Confirm all workstations in the audit log have their Python venvs isolated outside the git repository, and verify no stray inf"
+        }
+      }
+    }
+  ],
+  "serve_tool_call_probe": {
+    "models_endpoint_status": 200,
+    "plain_chat_status": 200,
+    "plain_chat_content": "Hello, welcome, glad",
+    "tool_chat_status": 200,
+    "tool_calls_returned": null,
+    "tool_chat_finish_reason": "stop",
+    "tool_chat_prompt_tokens": 31,
+    "tool_chat_content": "I'm unable to retrieve real-time weather data directly. You can use the **get_weather** tool to query current weather information for Tokyo. Please let me know if you need further assistance",
+    "verdict": "OpenAI /v1/models and plain /v1/chat/completions work, but tool-calling FAILS on Spark-X2.5-1.7B_int4.litertlm (silently ignores tools schema, returns plain prose; bundle declares Supports Function Call: NO)."
+  },
+  "litert_torch_ffn5632_feasibility": {
+    "litert_torch_version": "0.12.0",
+    "builtin_spark2_5_support": false,
+    "custom_intermediate_size_5632_cpu_gpu": "Feasible with custom patch: export_hf loads AutoModelForCausalLM(trust_remote_code=True) and reads intermediate_size dynamically from config.json, but requires patching modeling_spark.py to dispatch attention through transformers' attention interface (as done in john-rocky/hf-to-litertlm) plus custom Jinja tool-call template and metadata.",
+    "apple_coreai_npu_llm_export": "NOT SUPPORTED: litert_torch 0.12.0 vendor_configs.py only supports qualcomm, mediatek, intel, google_tensor, samsung (zero Apple Core AI NPU LLM export pipeline)."
+  },
+  "verdict": {
+    "decision": "NO-GO",
+    "summary": "Do not replace llama.cpp Metal with LiteRT-LM / Apple Core AI for SparkACEHarness on M5 today. No Apple Core AI NPU LLM export or bundle exists (litert-lm --backend npu silently falls back to CPU XNNPACK), LiteRT-LM GPU (Metal/WebGPU) is 2.9x slower on 1.75k-token prefill (660 vs 1924 tok/s; 2.67s vs 0.92s TTFT), community Spark bundles are hard-capped at 4096 context (vs 32K required) with no tool calling, and anonymous peak memory footprint is 3.6x higher at 4K (1015 vs 283 MiB). Warm LiteRT-LM GPU decode (+12-16%, 85.8-92.4 vs 76.5-79.6 tok/s) does not offset these blockers."
+  }
+}

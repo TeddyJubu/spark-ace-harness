@@ -96,6 +96,11 @@ def cuda_bf16_supported() -> bool:
         return bool(torch.cuda.is_bf16_supported())
 
 
+def single_device_map(device_index: int = 0) -> dict[str, int] | str:
+    """Pin an entire model to one CUDA device (or CPU) so tied embed/lm_head never split across GPUs."""
+    return {"": int(device_index)} if torch.cuda.is_available() else "cpu"
+
+
 def assert_synthetic_data_path(data_path: str | Path) -> None:
     """Guard against accidentally calibrating or training on OfficeBench fixtures or gold answers."""
     normalized = str(data_path).lower()
@@ -686,7 +691,7 @@ def run_pruning_pipeline(
     torch_dtype = getattr(torch, dtype)
     log(f"Loading tokenizer & base model from {base_model_dir} (dtype={dtype})")
     tokenizer = AutoTokenizer.from_pretrained(base_model_dir, trust_remote_code=True)
-    device_map = "auto" if torch.cuda.is_available() else "cpu"
+    device_map = single_device_map()
     model = AutoModelForCausalLM.from_pretrained(
         base_model_dir,
         torch_dtype=torch_dtype,

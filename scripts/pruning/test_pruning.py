@@ -1797,6 +1797,450 @@ def test_attempt12_mac_admin_dataset_hygiene_and_cot_stats():
     assert split_all["leakage_report"]["general_probe_strict_passed"] is True
 
 
+def test_single_device_map_pins_gpu0_and_no_auto_device_map_remains(tmp_path, monkeypatch):
+    import re as _re
+    import sys
+    import types
+
+    from scripts.pruning import colab_runner as cr
+    from scripts.pruning import prune_spark as ps
+    from scripts.pruning import recover_and_export as re_mod
+
+    # 1) Static regression guard: ZERO device_map="auto" anywhere in scripts/pruning/*.py (outside tests).
+    pruning_dir = Path(__file__).resolve().parent
+    auto_re = _re.compile(r"""(?:device_map\s*=|["']device_map["']\s*:)\s*["']auto["']""")
+    offenders: list[str] = []
+    for py_file in sorted(pruning_dir.glob("*.py")):
+        if py_file.name == "test_pruning.py":
+            continue
+        for lineno, line in enumerate(py_file.read_text(encoding="utf-8").splitlines(), start=1):
+            if auto_re.search(line):
+                offenders.append(f"{py_file.name}:{lineno}: {line.strip()}")
+    assert offenders == [], f"Found forbidden device_map='auto' in pruning scripts: {offenders}"
+
+    # 2) single_device_map pins to {"": 0} on CUDA (never "auto") and "cpu" on CPU.
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    assert ps.single_device_map() == {"": 0}
+    assert ps.single_device_map(1) == {"": 1}
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    assert ps.single_device_map() == "cpu"
+
+    # 3) Behavioral regression: every loader (precision_check, prune_spark, val-NLL loaders) passes {"": 0} on CUDA.
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "get_device_name", lambda _i=0: "Tesla T4")
+    monkeypatch.setattr(torch.cuda, "is_bf16_supported", lambda **_kw: False)
+
+    seen_device_maps: list[tuple[str, object]] = []
+
+    class _StopAfterLoad(RuntimeError):
+        pass
+
+    class _FakeAutoModel:
+        @classmethod
+        def from_pretrained(cls, path, **kwargs):
+            seen_device_maps.append((str(path), kwargs.get("device_map")))
+            raise _StopAfterLoad("captured_device_map")
+
+    class _FakeAutoTok:
+        @classmethod
+        def from_pretrained(cls, _path, **_kwargs):
+            return SimpleNamespace(chat_template="x", eos_token_id=1)
+
+    fake_tf = types.ModuleType("transformers")
+    fake_tf.AutoModelForCausalLM = _FakeAutoModel  # type: ignore[attr-defined]
+    fake_tf.AutoTokenizer = _FakeAutoTok  # type: ignore[attr-defined]
+    fake_peft = types.ModuleType("peft")
+    fake_peft.LoraConfig = object  # type: ignore[attr-defined]
+    fake_peft.get_peft_model = lambda m, _c: m  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "transformers", fake_tf)
+    monkeypatch.setitem(sys.modules, "peft", fake_peft)
+
+    dummy_data = tmp_path / "train_sft.jsonl"
+    dummy_data.write_text('{"id":"r0","messages":[]}\n', encoding="utf-8")
+
+    # a) colab_runner.precision_check
+    with pytest.raises(_StopAfterLoad):
+        cr.precision_check(tmp_path / "base_prec", dummy_data)
+    # b) prune_spark.run_pruning_pipeline
+    with pytest.raises(_StopAfterLoad):
+        ps.run_pruning_pipeline(tmp_path / "base_prune", dummy_data, tmp_path / "out_prune")
+    # c) recover_and_export.evaluate_val_nll_comparison
+    monkeypatch.setattr(re_mod, "encode_sft_records", lambda *_a, **_kw: [{"id": "v0", "input_ids": [1, 2], "assistant_mask": [0, 1]}])
+    with pytest.raises(_StopAfterLoad):
+        re_mod.evaluate_val_nll_comparison(tmp_path / "base_val1", dummy_data, tmp_path / "val1.json")
+    # d) recover_and_export.evaluate_non_overlapping_val_nll
+    monkeypatch.setattr(
+        re_mod,
+        "build_non_overlapping_split",
+        lambda *_a, **_kw: {
+            "val_task_rows": [{"id": "t0", "messages": []}],
+            "general_val_probes": [{"id": "p0", "messages": []}],
+            "leakage_report": {"passed": True},
+        },
+    )
+    monkeypatch.setattr(re_mod, "_encode_records_list", lambda *_a, **_kw: [{"id": "v0", "input_ids": [1, 2], "assistant_mask": [0, 1]}])
+    with pytest.raises(_StopAfterLoad):
+        re_mod.evaluate_non_overlapping_val_nll(tmp_path / "base_val2", dummy_data, dummy_data, tmp_path / "val2.json")
+
+    assert len(seen_device_maps) == 4
+    for label, dm in seen_device_maps:
+        assert dm == {"": 0}, f"Loader {label} passed device_map={dm!r} instead of {{'': 0}}"
+
+
+def test_recovery_guard_aborts_rejected_export_unless_overridden(tmp_path, monkeypatch):
+    import sys
+    import types
+
+    from scripts.pruning import colab_runner as cr
+    from scripts.pruning import recover_and_export as re_mod
+
+    # 1) CLI flags exist and default safely to allow_rejected_export=False.
+    cr_args = cr.build_parser().parse_args(["run", "--work-dir", str(tmp_path / "w"), "--mode", "kl_distill"])
+    assert cr_args.allow_rejected_export is False
+    assert cr_args.cot_max_new_tokens >= 1024
+    cr_args_ov = cr.build_parser().parse_args([
+        "run", "--work-dir", str(tmp_path / "w"), "--mode", "kl_distill",
+        "--allow-rejected-export", "--cot-max-new-tokens", "1280", "--eval-every", "8",
+    ])
+    assert cr_args_ov.allow_rejected_export is True
+    assert cr_args_ov.cot_max_new_tokens == 1280
+    assert cr_args_ov.eval_every == 8
+
+    re_args = re_mod.parse_args([
+        "distill",
+        "--base-hf", str(tmp_path / "b"),
+        "--pruned-dir", str(tmp_path / "p"),
+        "--train-data", str(tmp_path / "tr.jsonl"),
+        "--val-data", str(tmp_path / "va.jsonl"),
+        "--adapter-dir", str(tmp_path / "a"),
+        "--merged-dir", str(tmp_path / "m"),
+    ])
+    assert re_args.allow_rejected_export is False
+    assert re_args.cot_max_new_tokens == re_mod.COT_PROBE_MAX_NEW_TOKENS
+
+    # 2) colab_runner.run_pipeline aborts and SKIPS export_gguf when recover_kl_distill raises RecoveryGuardError.
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    (data_dir / "train_sft.jsonl").write_text("{}\n", encoding="utf-8")
+    (data_dir / "val_sft.jsonl").write_text("{}\n", encoding="utf-8")
+    base_hf = tmp_path / "base_hf"
+    base_hf.mkdir()
+    (base_hf / "config.json").write_text("{}", encoding="utf-8")
+    qbin = tmp_path / "llama-quantize"
+    qbin.write_text("#!/bin/sh\n", encoding="utf-8")
+    work = tmp_path / "work_abort"
+    (work / "pruned_hf").mkdir(parents=True)
+    (work / "pruned_hf/config.json").write_text("{}", encoding="utf-8")
+
+    export_calls: list[dict] = []
+    monkeypatch.setattr(re_mod, "export_gguf", lambda **kw: (export_calls.append(kw), {"gguf_bytes": 123})[1])
+    monkeypatch.setattr(re_mod, "evaluate_non_overlapping_val_nll", lambda **_kw: {"ok": True})
+
+    orig_recover_kl_distill = re_mod.recover_kl_distill
+
+    def _fail_guard(**_kw):
+        raise re_mod.RecoveryGuardError(
+            "Recovery guard FAILED (final_step_guard_not_met)",
+            meta={"merged_from": "final_step_guard_not_met", "guard_passed": False, "export_skipped": True},
+        )
+
+    monkeypatch.setattr(re_mod, "recover_kl_distill", _fail_guard)
+    args_abort = cr.build_parser().parse_args([
+        "run",
+        "--work-dir", str(work),
+        "--data-dir", str(data_dir),
+        "--base-hf", str(base_hf),
+        "--llama-dir", str(tmp_path),
+        "--llama-quantize", str(qbin),
+        "--mode", "kl_distill",
+        "--skip-prune",
+    ])
+    with pytest.raises(re_mod.RecoveryGuardError, match="final_step_guard_not_met"):
+        cr.run_pipeline(args_abort)
+    assert export_calls == [], "export_gguf must NOT run when recovery guard fails"
+    rep = json.loads((work / "PRUNING_REPORT.json").read_text(encoding="utf-8"))
+    assert rep["status"] == "failed_guard"
+    assert rep["pruned_gguf"]["skipped"] is True
+    assert rep["recovery"]["merged_from"] == "final_step_guard_not_met"
+
+    # 3) --skip-recover on an existing rejected merged_hf refuses export by default, and exports with --allow-rejected-export.
+    work2 = tmp_path / "work_reuse"
+    (work2 / "pruned_hf").mkdir(parents=True)
+    (work2 / "pruned_hf/config.json").write_text("{}", encoding="utf-8")
+    (work2 / "merged_hf").mkdir(parents=True)
+    (work2 / "merged_hf/config.json").write_text("{}", encoding="utf-8")
+    (work2 / "merged_hf/recovery_meta.json").write_text(
+        json.dumps({"merged_from": "final_step_guard_not_met", "guard_passed": False}),
+        encoding="utf-8",
+    )
+    args_reuse_blocked = cr.build_parser().parse_args([
+        "run", "--work-dir", str(work2), "--data-dir", str(data_dir),
+        "--base-hf", str(base_hf), "--llama-dir", str(tmp_path), "--llama-quantize", str(qbin),
+        "--mode", "kl_distill", "--skip-prune", "--skip-recover", "--skip-val-nll",
+    ])
+    with pytest.raises(re_mod.RecoveryGuardError, match="Refusing to export rejected checkpoint"):
+        cr.run_pipeline(args_reuse_blocked)
+    assert export_calls == []
+
+    args_reuse_override = cr.build_parser().parse_args([
+        "run", "--work-dir", str(work2), "--data-dir", str(data_dir),
+        "--base-hf", str(base_hf), "--llama-dir", str(tmp_path), "--llama-quantize", str(qbin),
+        "--mode", "kl_distill", "--skip-prune", "--skip-recover", "--skip-val-nll", "--allow-rejected-export",
+    ])
+    res_ov = cr.run_pipeline(args_reuse_override)
+    assert res_ov["status"] == "succeeded"
+    assert len(export_calls) == 1
+
+    # 4) End-to-end recover_kl_distill unit test: 0 accepted checkpoints raises RecoveryGuardError (no merge),
+    #    while allow_rejected_export=True merges and returns guard_passed=False.
+    monkeypatch.setattr(re_mod, "recover_kl_distill", orig_recover_kl_distill)
+    cfg = TinySpark2_5Config(intermediate_size=256, num_hidden_layers=2, layer_types=["sliding_attention", "full_attention"])
+
+    class _FakePeftWrap(nn.Module):
+        def __init__(self, m):
+            super().__init__()
+            self.m = m
+            self.config = m.config
+            self.saved_dirs: list[Path] = []
+
+        def enable_input_require_grads(self):
+            pass
+
+        def forward(self, input_ids, use_cache=False):
+            return self.m(input_ids=input_ids, use_cache=use_cache)
+
+        def save_pretrained(self, d, **_kw):
+            Path(d).mkdir(parents=True, exist_ok=True)
+            (Path(d) / "adapter_model.safetensors").write_bytes(b"ADAPTER")
+            self.saved_dirs.append(Path(d))
+
+        def merge_and_unload(self):
+            return self.m
+
+    class _FakeBaseModel(TinySparkForCausalLM):
+        def gradient_checkpointing_enable(self):
+            pass
+
+        def enable_input_require_grads(self):
+            pass
+
+        def save_pretrained(self, d, **_kw):
+            Path(d).mkdir(parents=True, exist_ok=True)
+            (Path(d) / "model.safetensors").write_bytes(b"MERGED")
+
+    class _FakeTok:
+        chat_template = "x"
+        eos_token_id = 1
+
+        def save_pretrained(self, d):
+            Path(d).mkdir(parents=True, exist_ok=True)
+
+    merge_called: list[str] = []
+
+    class _FakePeftModel:
+        @classmethod
+        def from_pretrained(cls, base_m, adir):
+            merge_called.append(str(adir))
+            return _FakePeftWrap(base_m)
+
+    fake_peft = types.ModuleType("peft")
+    fake_peft.LoraConfig = lambda **kw: kw  # type: ignore[attr-defined]
+    fake_peft.PeftModel = _FakePeftModel  # type: ignore[attr-defined]
+    fake_peft.get_peft_model = lambda m, _c: _FakePeftWrap(m)  # type: ignore[attr-defined]
+
+    fake_tf = types.ModuleType("transformers")
+    fake_tf.AutoModelForCausalLM = SimpleNamespace(from_pretrained=lambda *_a, **_kw: _FakeBaseModel(cfg))  # type: ignore[attr-defined]
+    fake_tf.AutoTokenizer = SimpleNamespace(from_pretrained=lambda *_a, **_kw: _FakeTok())  # type: ignore[attr-defined]
+    fake_tf.get_cosine_schedule_with_warmup = lambda opt, **_kw: torch.optim.lr_scheduler.LambdaLR(opt, lambda _s: 1.0)  # type: ignore[attr-defined]
+
+    monkeypatch.setitem(sys.modules, "peft", fake_peft)
+    monkeypatch.setitem(sys.modules, "transformers", fake_tf)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    monkeypatch.setattr(
+        re_mod,
+        "build_non_overlapping_split",
+        lambda *_a, **_kw: {
+            "train_task_rows": [{"id": "t0", "family": "f1", "messages": [{"role": "assistant", "content": "ok"}]}],
+            "general_distill_rows": [{"id": "g0", "family": "gen", "messages": [{"role": "assistant", "content": "ok"}]}],
+            "val_task_rows": [{"id": "vt0", "family": "f2", "messages": [{"role": "assistant", "content": "ok"}]}],
+            "general_val_probes": [{"id": "vp0", "family": "gp", "messages": [{"role": "assistant", "content": "ok"}]}],
+            "leakage_report": {"exact_duplicate_count": 0, "max_similarity": 0.1, "passed": True},
+        },
+    )
+    sample_enc = [{"id": "s0", "family": "f", "split": "s", "input_ids": [1, 2, 3, 4, 5, 6], "assistant_mask": [0, 0, 0, 1, 1, 1], "labels": [-100, -100, -100, 4, 5, 6]}]
+    monkeypatch.setattr(re_mod, "_encode_records_list", lambda *_a, **_kw: list(sample_enc))
+    # Force python_sanity to fail on every checkpoint so 0 checkpoints are accepted
+    monkeypatch.setattr(re_mod, "run_python_json_sanity_probe", lambda *_a, **_kw: {"passed": False, "reason": "syntax_error"})
+    monkeypatch.setattr(
+        re_mod,
+        "run_cot_hygiene_probe",
+        lambda *_a, **_kw: {"passed": True, "reason": "ok", "thinking_chars": 300, "thinking_tokens": 80, "answer_chars": 50, "answer_tokens": 12},
+    )
+
+    pruned_dir = tmp_path / "pruned_e2e"
+    pruned_dir.mkdir()
+    merged_dir = tmp_path / "merged_e2e"
+    with pytest.raises(re_mod.RecoveryGuardError, match="final_step_guard_not_met"):
+        re_mod.recover_kl_distill(
+            tmp_path / "base_e2e",
+            pruned_dir,
+            tmp_path / "tr.jsonl",
+            tmp_path / "va.jsonl",
+            tmp_path / "adapter_e2e",
+            merged_dir,
+            epochs=1.0,
+            grad_accum=2,
+            allow_rejected_export=False,
+        )
+    assert merge_called == [], "Rejected checkpoint must NOT be merged when allow_rejected_export=False"
+    assert not (merged_dir / "model.safetensors").exists()
+    saved_meta = json.loads((merged_dir / "recovery_meta.json").read_text(encoding="utf-8"))
+    assert saved_meta["guard_passed"] is False and saved_meta["export_skipped"] is True
+
+    # With allow_rejected_export=True, merge proceeds and records guard_passed=False, allow_rejected_export=True.
+    meta_ov = re_mod.recover_kl_distill(
+        tmp_path / "base_e2e",
+        pruned_dir,
+        tmp_path / "tr.jsonl",
+        tmp_path / "va.jsonl",
+        tmp_path / "adapter_e2e2",
+        tmp_path / "merged_e2e2",
+        epochs=1.0,
+        grad_accum=2,
+        allow_rejected_export=True,
+    )
+    assert len(merge_called) == 1
+    assert meta_ov["guard_passed"] is False
+    assert meta_ov["allow_rejected_export"] is True
+    assert meta_ov["export_skipped"] is False
+
+
+def test_cot_hygiene_probe_calibrated_cap_and_teacher_self_check(tmp_path, monkeypatch):
+    import inspect
+    import sys
+    import types
+
+    from scripts.pruning import recover_and_export as re_mod
+
+    # 1) Default cap must be calibrated well above the broken 384-token Attempt-12 cap (unpassable even by base).
+    assert re_mod.COT_PROBE_MAX_NEW_TOKENS >= 1024
+    sig = inspect.signature(re_mod.run_cot_hygiene_probe)
+    assert sig.parameters["max_new_tokens"].default == re_mod.COT_PROBE_MAX_NEW_TOKENS
+
+    # 2) A base-like response with 450 thinking tokens + </think> + concise answer fails at 384 and passes at default 1024.
+    think_words = ["reason"] * 450
+    ans_words = ["Use", "`cfg.get('overrides') or []`", "so", "None", "falls", "back", "to", "empty."]
+    full_tokens = think_words + ["</think>"] + ans_words
+
+    class _MockTok:
+        eos_token_id = 0
+
+        def __init__(self, accept_effort: bool = True):
+            self.accept_effort = accept_effort
+            self.seen_effort: list[object] = []
+
+        def apply_chat_template(self, messages, *, tokenize=False, add_generation_prompt=True, enable_thinking=True, **kw):
+            if not self.accept_effort and "thinking_effort" in kw:
+                raise TypeError("unexpected keyword argument 'thinking_effort'")
+            self.seen_effort.append(kw.get("thinking_effort"))
+            return "PROMPT"
+
+        def __call__(self, _prompt, return_tensors="pt"):
+            class _Enc(dict):
+                def __init__(self):
+                    t = torch.tensor([[1, 2]], dtype=torch.long)
+                    super().__init__(input_ids=t)
+                    self.input_ids = t
+
+                def to(self, _dev):
+                    return self
+
+            return _Enc()
+
+        def decode(self, ids, skip_special_tokens=False):
+            n = len(ids)
+            return " ".join(full_tokens[:n])
+
+        def encode(self, text, add_special_tokens=False):
+            return text.split()
+
+    class _MockGenModel(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.p = nn.Parameter(torch.zeros(1))
+            self.config = SimpleNamespace(use_cache=True)
+
+        def generate(self, input_ids, max_new_tokens=16, **_kw):
+            n_gen = min(len(full_tokens), int(max_new_tokens))
+            gen = torch.arange(10, 10 + n_gen, dtype=torch.long).unsqueeze(0)
+            return torch.cat([input_ids, gen], dim=1)
+
+    m = _MockGenModel()
+    tok_with_effort = _MockTok(accept_effort=True)
+    # Old 384 cap fails with missing_closing_think_tag
+    res_old_cap = re_mod.run_cot_hygiene_probe(m, tok_with_effort, max_new_tokens=384)
+    assert res_old_cap["passed"] is False and res_old_cap["reason"] == "missing_closing_think_tag"
+    # New calibrated default cap (1024) passes cleanly and requests thinking_effort="low"
+    res_new_cap = re_mod.run_cot_hygiene_probe(m, tok_with_effort)
+    assert res_new_cap["passed"] is True, res_new_cap
+    assert res_new_cap["max_new_tokens"] == re_mod.COT_PROBE_MAX_NEW_TOKENS
+    assert tok_with_effort.seen_effort[-1] == "low"
+    # Tokenizer without thinking_effort kwarg falls back gracefully
+    tok_no_effort = _MockTok(accept_effort=False)
+    res_fb = re_mod.run_cot_hygiene_probe(m, tok_no_effort)
+    assert res_fb["passed"] is True and tok_no_effort.seen_effort == [None]
+
+    # 3) Teacher self-check: recover_kl_distill fails fast BEFORE training if unmodified base teacher fails CoT probe.
+    cfg = TinySpark2_5Config(intermediate_size=256, num_hidden_layers=2, layer_types=["sliding_attention", "full_attention"])
+    fake_tf = types.ModuleType("transformers")
+    fake_tf.AutoModelForCausalLM = SimpleNamespace(from_pretrained=lambda *_a, **_kw: TinySparkForCausalLM(cfg))  # type: ignore[attr-defined]
+    fake_tf.AutoTokenizer = SimpleNamespace(from_pretrained=lambda *_a, **_kw: SimpleNamespace(chat_template="x", eos_token_id=1))  # type: ignore[attr-defined]
+    fake_tf.get_cosine_schedule_with_warmup = lambda opt, **_kw: opt  # type: ignore[attr-defined]
+    fake_peft = types.ModuleType("peft")
+    fake_peft.LoraConfig = object  # type: ignore[attr-defined]
+    fake_peft.PeftModel = object  # type: ignore[attr-defined]
+    fake_peft.get_peft_model = lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("Must fail before loading student"))  # type: ignore[attr-defined]
+
+    monkeypatch.setitem(sys.modules, "transformers", fake_tf)
+    monkeypatch.setitem(sys.modules, "peft", fake_peft)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    monkeypatch.setattr(
+        re_mod,
+        "build_non_overlapping_split",
+        lambda *_a, **_kw: {
+            "train_task_rows": [{"id": "t0", "family": "f1", "messages": []}],
+            "general_distill_rows": [],
+            "val_task_rows": [{"id": "vt0", "family": "f2", "messages": []}],
+            "general_val_probes": [{"id": "vp0", "family": "gp", "messages": []}],
+            "leakage_report": {"exact_duplicate_count": 0, "max_similarity": 0.1, "passed": True},
+        },
+    )
+    sample_enc = [{"id": "s0", "family": "f", "split": "s", "input_ids": [1, 2, 3, 4], "assistant_mask": [0, 0, 1, 1], "labels": [-100, -100, 3, 4]}]
+    monkeypatch.setattr(re_mod, "_encode_records_list", lambda *_a, **_kw: list(sample_enc))
+    monkeypatch.setattr(
+        re_mod,
+        "run_cot_hygiene_probe",
+        lambda *_a, **_kw: {"passed": False, "reason": "missing_closing_think_tag", "thinking_tokens": 384},
+    )
+    with pytest.raises(RuntimeError, match="CoT hygiene probe self-check FAILED on unmodified base teacher"):
+        re_mod.recover_kl_distill(
+            tmp_path / "b",
+            tmp_path / "p",
+            tmp_path / "tr.jsonl",
+            tmp_path / "va.jsonl",
+            tmp_path / "a",
+            tmp_path / "m",
+            enable_cot_guard=True,
+        )
+
+    # 4) FP16 GradScaler protection: verify recover_kl_distill wires GradScaler and fp32 LoRA master weights.
+    re_src = (Path(__file__).resolve().parent / "recover_and_export.py").read_text(encoding="utf-8")
+    assert "torch.amp.GradScaler" in re_src
+    assert "scaler.unscale_(optimizer)" in re_src
+    assert "p.data = p.data.float()" in re_src
+
+
+
 
 
 

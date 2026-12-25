@@ -134,16 +134,17 @@ def precision_check(base_hf: Path, train_data: Path) -> dict[str, Any]:
     from peft import LoraConfig, get_peft_model
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
+    from scripts.pruning.prune_spark import single_device_map
     from scripts.pruning.recover_and_export import encode_sft_records, select_compute_dtype
 
     dtype = select_compute_dtype()
-    device = "cuda" if torch.cuda.is_available() else "cpu"
+    device = "cuda:0" if torch.cuda.is_available() else "cpu"
     log(f"Precision check: device={device}, dtype={dtype}, gpu={torch.cuda.get_device_name(0) if torch.cuda.is_available() else 'none'}")
     tok = AutoTokenizer.from_pretrained(base_hf, trust_remote_code=True)
     model = AutoModelForCausalLM.from_pretrained(
         base_hf,
         torch_dtype=dtype,
-        device_map="auto" if torch.cuda.is_available() else "cpu",
+        device_map=single_device_map(),
         trust_remote_code=True,
     )
     model.config.use_cache = False
@@ -236,6 +237,8 @@ def resolve_data_paths(
 def run_pipeline(args: argparse.Namespace) -> dict[str, Any]:
     from scripts.pruning.prune_spark import run_pruning_pipeline
     from scripts.pruning.recover_and_export import (
+        COT_PROBE_MAX_NEW_TOKENS,
+        RecoveryGuardError,
         evaluate_non_overlapping_val_nll,
         export_gguf,
         recover_kl_distill,
@@ -337,8 +340,23 @@ def run_pipeline(args: argparse.Namespace) -> dict[str, Any]:
                 train_all_families=args.train_all_families,
                 enable_cot_guard=not args.disable_cot_guard,
                 min_cot_chars=args.min_cot_chars,
+                cot_max_new_tokens=getattr(args, "cot_max_new_tokens", COT_PROBE_MAX_NEW_TOKENS),
+                allow_rejected_export=bool(getattr(args, "allow_rejected_export", False)),
+                eval_every=int(getattr(args, "eval_every", 0)),
             )
             save_report()
+
+        # Refuse to export a rejected checkpoint even when --skip-recover reuses an earlier merged_hf.
+        rec_meta_path = merged_hf / "recovery_meta.json"
+        if not bool(getattr(args, "allow_rejected_export", False)) and rec_meta_path.is_file():
+            rec_meta = json.loads(rec_meta_path.read_text(encoding="utf-8"))
+            merged_from = str(rec_meta.get("merged_from") or "")
+            if rec_meta.get("guard_passed") is False or merged_from.endswith("guard_not_met"):
+                raise RecoveryGuardError(
+                    f"Refusing to export rejected checkpoint ({merged_from or 'guard_not_met'}) at {merged_hf}; "
+                    "pass --allow-rejected-export to override.",
+                    meta=rec_meta,
+                )
 
         pruned_gguf = work / "pruned-Q4_K_M.gguf"
         if args.skip_export and pruned_gguf.is_file():
@@ -364,6 +382,7 @@ def run_pipeline(args: argparse.Namespace) -> dict[str, Any]:
                 pruned_hf=pruned_hf,
                 merged_hf=merged_hf,
                 train_all_families=args.train_all_families,
+                cot_max_new_tokens=getattr(args, "cot_max_new_tokens", COT_PROBE_MAX_NEW_TOKENS),
             )
             save_report()
 
@@ -372,6 +391,15 @@ def run_pipeline(args: argparse.Namespace) -> dict[str, Any]:
         save_report()
         log(f"DONE status=succeeded elapsed={report['elapsed_seconds']}s report={report_path}")
         return report
+    except RecoveryGuardError as exc:
+        if exc.meta:
+            report["recovery"] = exc.meta
+        report["pruned_gguf"] = {"skipped": True, "reason": str(exc)}
+        report["status"] = "failed_guard"
+        report["error"] = repr(exc)
+        report["elapsed_seconds"] = round(time.monotonic() - t0, 2)
+        save_report()
+        raise
     except Exception as exc:
         report["status"] = "failed"
         report["error"] = repr(exc)
@@ -406,7 +434,10 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--alpha-kl-task", type=float, default=0.85)
     r.add_argument("--max-general-nll-regression", type=float, default=0.15)
     r.add_argument("--min-cot-chars", type=int, default=120)
+    r.add_argument("--cot-max-new-tokens", type=int, default=1024)
     r.add_argument("--disable-cot-guard", action="store_true")
+    r.add_argument("--allow-rejected-export", action="store_true")
+    r.add_argument("--eval-every", type=int, default=0)
     r.add_argument("--train-all-families", action="store_true")
     r.add_argument("--download-base", action="store_true")
     r.add_argument("--build-quantize", action="store_true")

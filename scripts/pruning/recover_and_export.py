@@ -43,6 +43,7 @@ try:
         inject_generation_tags,
         log,
         patch_modeling_spark_for_bnb,
+        single_device_map,
         verify_pruned_model_forward,
     )
 except ImportError:
@@ -61,8 +62,17 @@ except ImportError:
         inject_generation_tags,
         log,
         patch_modeling_spark_for_bnb,
+        single_device_map,
         verify_pruned_model_forward,
     )
+
+
+class RecoveryGuardError(RuntimeError):
+    """Raised when recovery produces no checkpoint passing acceptance guards (prevents exporting bad weights)."""
+
+    def __init__(self, message: str, *, meta: dict[str, Any] | None = None) -> None:
+        super().__init__(message)
+        self.meta: dict[str, Any] = meta or {}
 
 
 def select_compute_dtype() -> torch.dtype:
@@ -379,12 +389,20 @@ def run_python_json_sanity_probe(model: torch.nn.Module, tokenizer: Any) -> dict
     }
 
 
-COT_HYGIENE_PROMPT = (
-    "A Python script failed with `TypeError: object of type 'NoneType' has no len()` on "
-    "`if len(cfg.get('overrides')) > 0:` while merging sorted JSON files. "
-    "Explain step by step why this fails when `'overrides'` is absent or null, how to fix it safely "
-    "without retrying the broken code, and how to verify the merged output before reporting completion."
+COT_HYGIENE_SYSTEM_PROMPT = (
+    "You are a concise Python assistant. Think briefly before giving a 2-sentence answer."
 )
+
+COT_HYGIENE_PROMPT = (
+    "Why does `len(cfg.get('overrides'))` raise `TypeError` when `'overrides'` is missing or null, "
+    "and what one-line fix prevents it?"
+)
+
+# Empirically calibrated on unmodified Spark-X2.6-1.7B base:
+# greedy finishes in 437-807 total tokens (365-737 thinking + 62-70 answer),
+# sampled (temp=0.6, thinking_effort=low) finishes in 252-578 total tokens (5/5 closed </think>).
+# Old 384-token cap on the 3-part essay prompt was unpassable even by unmodified base (2048/2048 unclosed).
+COT_PROBE_MAX_NEW_TOKENS = 1024
 
 
 def run_cot_hygiene_probe(
@@ -392,7 +410,8 @@ def run_cot_hygiene_probe(
     tokenizer: Any,
     *,
     min_thinking_chars: int = 120,
-    max_new_tokens: int = 384,
+    max_new_tokens: int = COT_PROBE_MAX_NEW_TOKENS,
+    thinking_effort: str | None = "low",
 ) -> dict[str, Any]:
     """Run a thinking-enabled greedy probe to verify CoT is not collapsed and </think> closes cleanly."""
     device = next(model.parameters()).device
@@ -402,15 +421,21 @@ def run_cot_hygiene_probe(
     model.config.use_cache = True
     try:
         messages = [
-            {"role": "system", "content": "You are a careful systems and Python assistant. Think through the root cause before answering concisely."},
+            {"role": "system", "content": COT_HYGIENE_SYSTEM_PROMPT},
             {"role": "user", "content": COT_HYGIENE_PROMPT},
         ]
-        prompt = tokenizer.apply_chat_template(
-            messages,
-            tokenize=False,
-            add_generation_prompt=True,
-            enable_thinking=True,
-        )
+        tpl_kwargs: dict[str, Any] = {
+            "tokenize": False,
+            "add_generation_prompt": True,
+            "enable_thinking": True,
+        }
+        if thinking_effort:
+            tpl_kwargs["thinking_effort"] = thinking_effort
+        try:
+            prompt = tokenizer.apply_chat_template(messages, **tpl_kwargs)
+        except TypeError:
+            tpl_kwargs.pop("thinking_effort", None)
+            prompt = tokenizer.apply_chat_template(messages, **tpl_kwargs)
         enc = tokenizer(prompt, return_tensors="pt").to(device)
         with torch.no_grad():
             out = model.generate(
@@ -433,6 +458,7 @@ def run_cot_hygiene_probe(
             "thinking_tokens": think_toks,
             "answer_chars": res["answer_chars"],
             "answer_tokens": ans_toks,
+            "max_new_tokens": int(max_new_tokens),
             "raw_output": text[:1200],
         }
     finally:
@@ -528,6 +554,10 @@ def recover_kl_distill(
     include_reasoning: bool | None = None,
     enable_cot_guard: bool = True,
     min_cot_chars: int = 120,
+    cot_max_new_tokens: int = COT_PROBE_MAX_NEW_TOKENS,
+    allow_rejected_export: bool = False,
+    max_grad_norm: float = 1.0,
+    eval_every: int = 0,
     seed: int = 42,
 ) -> dict[str, Any]:
     """Recover pruned model via frozen-teacher KL logit distillation with zero-overlap validation.
@@ -607,7 +637,12 @@ def recover_kl_distill(
     base_val_tasks = compute_assistant_nll(teacher, val_task_enc)
     base_val_probes = compute_assistant_nll(teacher, val_probe_enc)
     teacher_cot = (
-        run_cot_hygiene_probe(teacher, tok, min_thinking_chars=min_cot_chars)
+        run_cot_hygiene_probe(
+            teacher,
+            tok,
+            min_thinking_chars=min_cot_chars,
+            max_new_tokens=cot_max_new_tokens,
+        )
         if enable_cot_guard
         else {"passed": True, "reason": "disabled"}
     )
@@ -615,8 +650,14 @@ def recover_kl_distill(
         f"Teacher baseline: unseen_tasks_nll={base_val_tasks['mean_nll']:.4f}, "
         f"general_probes_nll={base_val_probes['mean_nll']:.4f}, "
         f"cot_hygiene={teacher_cot.get('passed')}({teacher_cot.get('reason')}, "
-        f"think_toks={teacher_cot.get('thinking_tokens', 0)})"
+        f"think_toks={teacher_cot.get('thinking_tokens', 0)}/{cot_max_new_tokens})"
     )
+    if enable_cot_guard and not teacher_cot.get("passed"):
+        raise RuntimeError(
+            "CoT hygiene probe self-check FAILED on unmodified base teacher: "
+            f"reason={teacher_cot.get('reason')}, thinking_tokens={teacher_cot.get('thinking_tokens', 0)}/"
+            f"{cot_max_new_tokens}. Increase --cot-max-new-tokens or pass --disable-cot-guard."
+        )
 
     log(f"Loading pruned student from {pruned_path} ({compute_dtype}) + LoRA r={lora_r} on {student_device}")
     student_base = AutoModelForCausalLM.from_pretrained(
@@ -638,8 +679,18 @@ def recover_kl_distill(
     )
     student = get_peft_model(student_base, lora_cfg)
     student.enable_input_require_grads()
-    trainable = sum(p.numel() for p in student.parameters() if p.requires_grad)
-    log(f"Trainable KL-distill LoRA params: {trainable:,}")
+    # Keep trainable LoRA master weights strictly in FP32 so FP16 AdamW updates never underflow.
+    for p in student.parameters():
+        if p.requires_grad and p.dtype != torch.float32:
+            p.data = p.data.float()
+    trainable_params = [p for p in student.parameters() if p.requires_grad]
+    trainable = sum(p.numel() for p in trainable_params)
+    use_grad_scaler = bool(compute_dtype == torch.float16 and student_device.type == "cuda")
+    scaler = torch.amp.GradScaler("cuda", enabled=use_grad_scaler)
+    log(
+        f"Trainable KL-distill LoRA params: {trainable:,} "
+        f"(compute_dtype={compute_dtype}, grad_scaler={use_grad_scaler}, max_grad_norm={max_grad_norm})"
+    )
 
     num_epochs_int = max(1, int(math.ceil(epochs)))
     total_examples = int(round(len(distill_pool) * epochs))
@@ -647,7 +698,7 @@ def recover_kl_distill(
     warmup_steps = max(1, int(total_opt_steps * 0.10))
 
     optimizer = torch.optim.AdamW(
-        [p for p in student.parameters() if p.requires_grad],
+        trainable_params,
         lr=lr,
         weight_decay=weight_decay,
     )
@@ -676,7 +727,12 @@ def recover_kl_distill(
         probe_res = compute_assistant_nll(student, val_probe_enc)
         sanity = run_python_json_sanity_probe(student, tok)
         cot = (
-            run_cot_hygiene_probe(student, tok, min_thinking_chars=min_cot_chars)
+            run_cot_hygiene_probe(
+                student,
+                tok,
+                min_thinking_chars=min_cot_chars,
+                max_new_tokens=cot_max_new_tokens,
+            )
             if enable_cot_guard
             else {"passed": True, "reason": "disabled", "thinking_chars": 0, "thinking_tokens": 0}
         )
@@ -737,13 +793,16 @@ def recover_kl_distill(
     # Step 0 pre-recovery baseline
     step0 = eval_checkpoint(0, "pre_recovery")
 
-    eval_interval = max(4, total_opt_steps // 6)
+    eval_interval = int(eval_every) if eval_every and eval_every > 0 else max(4, total_opt_steps // 6)
     torch.manual_seed(seed)
     t0 = time.monotonic()
     opt_step = 0
     seen_examples = 0
     accum_count = 0
     running_kl = 0.0
+    running_ce = 0.0
+    ce_count = 0
+    skipped_fp16_steps = 0
     optimizer.zero_grad(set_to_none=True)
 
     for ep in range(num_epochs_int):
@@ -774,23 +833,46 @@ def recover_kl_distill(
                 chunk_size=chunk_size,
             )
             del t_logits, s_logits
-            (loss / float(grad_accum)).backward()
+            scaled_loss = loss / float(grad_accum)
+            if use_grad_scaler:
+                scaler.scale(scaled_loss).backward()
+            else:
+                scaled_loss.backward()
             running_kl += m["kl_loss"]
+            if alpha_kl < 1.0:
+                running_ce += m["ce_loss"]
+                ce_count += 1
             seen_examples += 1
             accum_count += 1
 
             if accum_count >= grad_accum or seen_examples >= total_examples:
-                torch.nn.utils.clip_grad_norm_([p for p in student.parameters() if p.requires_grad], 1.0)
-                optimizer.step()
-                scheduler.step()
+                if use_grad_scaler:
+                    scaler.unscale_(optimizer)
+                    grad_norm = float(torch.nn.utils.clip_grad_norm_(trainable_params, max_grad_norm))
+                    prev_scale = scaler.get_scale()
+                    scaler.step(optimizer)
+                    scaler.update()
+                    if scaler.get_scale() < prev_scale:
+                        skipped_fp16_steps += 1
+                    else:
+                        scheduler.step()
+                else:
+                    grad_norm = float(torch.nn.utils.clip_grad_norm_(trainable_params, max_grad_norm))
+                    optimizer.step()
+                    scheduler.step()
                 optimizer.zero_grad(set_to_none=True)
                 opt_step += 1
                 if opt_step % 4 == 0 or opt_step == total_opt_steps:
+                    ce_part = f" avg_ce={running_ce / ce_count:.4f}" if ce_count > 0 else ""
+                    scale_part = f" scale={scaler.get_scale():.0f}" if use_grad_scaler else ""
                     log(
                         f"opt_step={opt_step}/{total_opt_steps} "
-                        f"avg_kl={running_kl / max(1, accum_count):.4f} lr={scheduler.get_last_lr()[0]:.2e}"
+                        f"avg_kl={running_kl / max(1, accum_count):.4f}{ce_part} "
+                        f"grad_norm={grad_norm:.3f} lr={scheduler.get_last_lr()[0]:.2e}{scale_part}"
                     )
                 running_kl = 0.0
+                running_ce = 0.0
+                ce_count = 0
                 accum_count = 0
 
                 if opt_step % eval_interval == 0 and opt_step < total_opt_steps:
@@ -802,20 +884,21 @@ def recover_kl_distill(
             break
 
     train_sec = round(time.monotonic() - t0, 2)
-    if best_state["saved"]:
+    guard_passed = bool(best_state["saved"])
+    if guard_passed:
         merge_adapter_dir = adapter_path
         merged_from = f"accepted_best_step_{best_state['step']}"
     elif best_any_state["saved"]:
         merge_adapter_dir = adapter_best_any
         merged_from = f"best_combined_step_{best_any_state['step']}_guard_not_met"
         log(
-            "WARNING: No KL checkpoint beat strict sanity+general guard; "
-            f"merging best-combined adapter from step={best_any_state['step']} for inspection"
+            "WARNING: No KL checkpoint beat strict sanity+general+CoT guards "
+            f"(best_combined step={best_any_state['step']})"
         )
     else:
         merge_adapter_dir = adapter_path
         merged_from = "final_step_guard_not_met"
-        log("WARNING: No KL checkpoint beat strict sanity+general guard; saving final adapter for inspection")
+        log("WARNING: No KL checkpoint beat strict sanity+general+CoT guards; saving final adapter for inspection")
         student.save_pretrained(adapter_path)
         tok.save_pretrained(adapter_path)
 
@@ -823,6 +906,68 @@ def recover_kl_distill(
     gc.collect()
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
+
+    meta: dict[str, Any] = {
+        "mode": "kl_distill",
+        "base_hf_dir": str(base_path),
+        "pruned_dir": str(pruned_path),
+        "adapter_dir": str(adapter_path),
+        "merged_dir": str(merged_path),
+        "leakage_report": {k: v for k, v in leakage_report.items() if k != "per_val"},
+        "train_task_rows": len(train_task_enc),
+        "general_distill_rows": len(general_distill_enc),
+        "val_unseen_task_rows": len(val_task_enc),
+        "val_general_probe_rows": len(val_probe_enc),
+        "epochs": epochs,
+        "lr": lr,
+        "lora_r": lora_r,
+        "lora_alpha": lora_alpha,
+        "lora_dropout": lora_dropout,
+        "weight_decay": weight_decay,
+        "grad_accum": grad_accum,
+        "max_grad_norm": max_grad_norm,
+        "eval_interval": eval_interval,
+        "temperature": temperature,
+        "alpha_kl_task": alpha_kl_task,
+        "max_general_nll_regression": max_general_nll_regression,
+        "include_reasoning": use_reasoning_mask,
+        "enable_cot_guard": enable_cot_guard,
+        "min_cot_chars": min_cot_chars,
+        "cot_max_new_tokens": cot_max_new_tokens,
+        "use_grad_scaler": use_grad_scaler,
+        "skipped_fp16_steps": skipped_fp16_steps,
+        "student_device": str(student_device),
+        "teacher_device": str(teacher_device),
+        "train_all_families": train_all_families,
+        "trainable_params": trainable,
+        "train_seconds": train_sec,
+        "teacher_baseline": {
+            "unseen_task_nll": base_val_tasks["mean_nll"],
+            "general_probe_nll": base_val_probes["mean_nll"],
+            "cot_hygiene": teacher_cot,
+        },
+        "pre_recovery_baseline": step0,
+        "best_checkpoint": best_state,
+        "best_combined_checkpoint": best_any_state,
+        "guard_passed": guard_passed,
+        "allow_rejected_export": bool(allow_rejected_export),
+        "merged_from": merged_from,
+        "eval_history": history,
+    }
+
+    if not guard_passed and not allow_rejected_export:
+        meta["export_skipped"] = True
+        meta["merged_smoke_check"] = None
+        (merged_path / "recovery_meta.json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+        raise RecoveryGuardError(
+            f"Recovery guard FAILED ({merged_from}): 0/{len(history)} eval checkpoints passed "
+            "python_sanity + general_nll + cot_hygiene guards. Aborting merge/export; "
+            "inspect recovery_meta.json or pass --allow-rejected-export to force export for post-mortem.",
+            meta=meta,
+        )
+
+    if not guard_passed and allow_rejected_export:
+        log(f"WARNING: --allow-rejected-export enabled; merging rejected adapter ({merged_from}) for inspection")
 
     log(f"Merging KL-distill LoRA adapter ({merged_from}) into pruned BF16 checkpoint on CPU")
     base_pruned = AutoModelForCausalLM.from_pretrained(
@@ -841,47 +986,8 @@ def recover_kl_distill(
     del merged_model, peft_model, base_pruned
     gc.collect()
 
-    meta = {
-        "mode": "kl_distill",
-        "base_hf_dir": str(base_path),
-        "pruned_dir": str(pruned_path),
-        "adapter_dir": str(adapter_path),
-        "merged_dir": str(merged_path),
-        "leakage_report": {k: v for k, v in leakage_report.items() if k != "per_val"},
-        "train_task_rows": len(train_task_enc),
-        "general_distill_rows": len(general_distill_enc),
-        "val_unseen_task_rows": len(val_task_enc),
-        "val_general_probe_rows": len(val_probe_enc),
-        "epochs": epochs,
-        "lr": lr,
-        "lora_r": lora_r,
-        "lora_alpha": lora_alpha,
-        "lora_dropout": lora_dropout,
-        "weight_decay": weight_decay,
-        "grad_accum": grad_accum,
-        "temperature": temperature,
-        "alpha_kl_task": alpha_kl_task,
-        "max_general_nll_regression": max_general_nll_regression,
-        "include_reasoning": use_reasoning_mask,
-        "enable_cot_guard": enable_cot_guard,
-        "min_cot_chars": min_cot_chars,
-        "student_device": str(student_device),
-        "teacher_device": str(teacher_device),
-        "train_all_families": train_all_families,
-        "trainable_params": trainable,
-        "train_seconds": train_sec,
-        "teacher_baseline": {
-            "unseen_task_nll": base_val_tasks["mean_nll"],
-            "general_probe_nll": base_val_probes["mean_nll"],
-            "cot_hygiene": teacher_cot,
-        },
-        "pre_recovery_baseline": step0,
-        "best_checkpoint": best_state,
-        "best_combined_checkpoint": best_any_state,
-        "merged_from": merged_from,
-        "eval_history": history,
-        "merged_smoke_check": smoke,
-    }
+    meta["export_skipped"] = False
+    meta["merged_smoke_check"] = smoke
     (merged_path / "recovery_meta.json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
     return meta
 
@@ -936,7 +1042,7 @@ def recover_lora(
     compute_dtype = select_compute_dtype()
     load_kwargs: dict[str, Any] = {
         "torch_dtype": compute_dtype,
-        "device_map": "auto" if torch.cuda.is_available() else "cpu",
+        "device_map": single_device_map(),
         "trust_remote_code": True,
     }
     if use_qlora:
@@ -1198,6 +1304,7 @@ def evaluate_non_overlapping_val_nll(
     merged_hf: str | Path | None = None,
     max_seq: int = 8192,
     train_all_families: bool = False,
+    cot_max_new_tokens: int = COT_PROBE_MAX_NEW_TOKENS,
 ) -> dict[str, Any]:
     """Evaluate task-val families + general EN/ZH/Python/JSON probes."""
     from transformers import AutoModelForCausalLM, AutoTokenizer
@@ -1220,13 +1327,13 @@ def evaluate_non_overlapping_val_nll(
         model = AutoModelForCausalLM.from_pretrained(
             path,
             torch_dtype=dtype,
-            device_map="auto" if torch.cuda.is_available() else "cpu",
+            device_map=single_device_map(),
             trust_remote_code=True,
         )
         unseen = compute_assistant_nll(model, val_task_enc)
         general = compute_assistant_nll(model, val_probe_enc)
         sanity = run_python_json_sanity_probe(model, tok)
-        cot = run_cot_hygiene_probe(model, tok)
+        cot = run_cot_hygiene_probe(model, tok, max_new_tokens=cot_max_new_tokens)
         del model
         gc.collect()
         if torch.cuda.is_available():
@@ -1288,7 +1395,7 @@ def evaluate_val_nll_comparison(
         model = AutoModelForCausalLM.from_pretrained(
             path,
             torch_dtype=dtype,
-            device_map="auto" if torch.cuda.is_available() else "cpu",
+            device_map=single_device_map(),
             trust_remote_code=True,
         )
         res = compute_assistant_nll(model, val_rows)
@@ -1546,7 +1653,11 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     d.add_argument("--alpha-kl-task", type=float, default=0.85)
     d.add_argument("--max-general-nll-regression", type=float, default=0.15)
     d.add_argument("--min-cot-chars", type=int, default=120)
+    d.add_argument("--cot-max-new-tokens", type=int, default=COT_PROBE_MAX_NEW_TOKENS)
     d.add_argument("--disable-cot-guard", action="store_true")
+    d.add_argument("--allow-rejected-export", action="store_true")
+    d.add_argument("--max-grad-norm", type=float, default=1.0)
+    d.add_argument("--eval-every", type=int, default=0)
     d.add_argument("--train-all-families", action="store_true")
     d.add_argument("--seed", type=int, default=42)
 
@@ -1624,6 +1735,10 @@ def main(argv: Sequence[str] | None = None) -> None:
             train_all_families=args.train_all_families,
             enable_cot_guard=not args.disable_cot_guard,
             min_cot_chars=args.min_cot_chars,
+            cot_max_new_tokens=args.cot_max_new_tokens,
+            allow_rejected_export=args.allow_rejected_export,
+            max_grad_norm=args.max_grad_norm,
+            eval_every=args.eval_every,
             seed=args.seed,
         )
         print(json.dumps(meta, indent=2), flush=True)

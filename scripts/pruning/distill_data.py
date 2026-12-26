@@ -743,9 +743,21 @@ def build_non_overlapping_split(
 
 
 def extract_python_block(text: str) -> str:
-    """Extract fenced ```python ... ``` code if present, else return raw text."""
-    m = re.search(r"```(?:python|py)?\s*\n(.*?)```", text, flags=re.S | re.I)
-    return (m.group(1) if m else text).strip()
+    """Extract fenced ```python ... ``` code if present, else return raw text.
+
+    Strips any leading <think>...</think> reasoning block and tolerates an unclosed
+    opening code fence (e.g. from truncation) so ast.parse reports the true code issue.
+    """
+    cleaned = text or ""
+    if "</think>" in cleaned:
+        cleaned = cleaned.split("</think>", 1)[1]
+    m = re.search(r"```(?:python|py)?\s*\n(.*?)```", cleaned, flags=re.S | re.I)
+    if m:
+        return m.group(1).strip()
+    m_open = re.search(r"```(?:python|py)?\s*\n(.*)", cleaned, flags=re.S | re.I)
+    if m_open:
+        return m_open.group(1).strip()
+    return cleaned.strip()
 
 
 def find_undefined_names(code: str) -> list[str]:

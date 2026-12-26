@@ -334,16 +334,33 @@ def compute_distill_step_loss(
     return total, metrics
 
 
+# Empirically calibrated on unmodified Spark-X2.6-1.7B base:
+# - Old Prompt 0 used 145/160 tokens (only 15 tokens headroom); new explicit prompts use 129 + 54 tokens.
+# - Old Prompt 1 ("Write a Python function `load_config(path)`...") did not request a self-contained
+#   snippet with imports, causing pruned/KL-recovered checkpoints to emit bare `def load_config(path):`
+#   without `import json` and fail 12/12 checkpoints with `missing_valid_json_import` in Attempt 13.
+PYTHON_SANITY_MAX_NEW_TOKENS = 256
+
+SANITY_SYSTEM_PROMPT = (
+    "You are a concise Python assistant. Reply with valid, self-contained Python code only "
+    "(including all required imports)."
+)
+
 SANITY_PROMPTS = (
-    "Write a short Python snippet that reads `inputs/metrics.json` (a list of dicts with "
-    "`team` and `cost`), sorts by `cost` descending then `team` ascending, and writes "
-    "the top 2 items to `output/top.json`.",
-    "Write a Python function `load_config(path)` that reads a JSON object from `path` "
-    "and returns the parsed dict.",
+    "Write a short, self-contained Python snippet (including imports) that reads `inputs/metrics.json` "
+    "(a list of dicts with `team` and `cost`), sorts by `cost` descending then `team` ascending, "
+    "and writes the top 2 items to `output/top.json`.",
+    "Write a complete, self-contained Python snippet (including all required imports) defining "
+    "`load_config(path)` that reads a JSON object from `path` and returns the parsed dict.",
 )
 
 
-def run_python_json_sanity_probe(model: torch.nn.Module, tokenizer: Any) -> dict[str, Any]:
+def run_python_json_sanity_probe(
+    model: torch.nn.Module,
+    tokenizer: Any,
+    *,
+    max_new_tokens: int = PYTHON_SANITY_MAX_NEW_TOKENS,
+) -> dict[str, Any]:
     """Run deterministic greedy Python/JSON generation probes (2 prompts) to catch broken code."""
     device = next(model.parameters()).device
     was_training = model.training
@@ -354,7 +371,7 @@ def run_python_json_sanity_probe(model: torch.nn.Module, tokenizer: Any) -> dict
     try:
         for user_prompt in SANITY_PROMPTS:
             messages = [
-                {"role": "system", "content": "You are a concise Python assistant. Reply with valid Python code only."},
+                {"role": "system", "content": SANITY_SYSTEM_PROMPT},
                 {"role": "user", "content": user_prompt},
             ]
             prompt = tokenizer.apply_chat_template(
@@ -367,12 +384,16 @@ def run_python_json_sanity_probe(model: torch.nn.Module, tokenizer: Any) -> dict
             with torch.no_grad():
                 out = model.generate(
                     **enc,
-                    max_new_tokens=160,
+                    max_new_tokens=max_new_tokens,
                     do_sample=False,
                     pad_token_id=tokenizer.eos_token_id,
                 )
-            text = tokenizer.decode(out[0][enc.input_ids.shape[1] :], skip_special_tokens=True)
+            gen_ids = out[0][enc.input_ids.shape[1] :]
+            text = tokenizer.decode(gen_ids, skip_special_tokens=True)
             res = check_python_sanity_output(text)
+            res["gen_tokens"] = int(len(gen_ids))
+            res["max_new_tokens"] = int(max_new_tokens)
+            res["truncated"] = bool(len(gen_ids) >= int(max_new_tokens))
             res["raw_output"] = text[:1000]
             checks.append(res)
     finally:
@@ -385,6 +406,7 @@ def run_python_json_sanity_probe(model: torch.nn.Module, tokenizer: Any) -> dict
         "reason": first["reason"] if failed else "ok",
         "code": first["code"],
         "raw_output": first["raw_output"],
+        "max_new_tokens": int(max_new_tokens),
         "checks": checks,
     }
 
@@ -555,6 +577,7 @@ def recover_kl_distill(
     enable_cot_guard: bool = True,
     min_cot_chars: int = 120,
     cot_max_new_tokens: int = COT_PROBE_MAX_NEW_TOKENS,
+    python_sanity_max_new_tokens: int = PYTHON_SANITY_MAX_NEW_TOKENS,
     allow_rejected_export: bool = False,
     max_grad_norm: float = 1.0,
     eval_every: int = 0,
@@ -636,6 +659,11 @@ def recover_kl_distill(
 
     base_val_tasks = compute_assistant_nll(teacher, val_task_enc)
     base_val_probes = compute_assistant_nll(teacher, val_probe_enc)
+    teacher_sanity = run_python_json_sanity_probe(
+        teacher,
+        tok,
+        max_new_tokens=python_sanity_max_new_tokens,
+    )
     teacher_cot = (
         run_cot_hygiene_probe(
             teacher,
@@ -649,9 +677,17 @@ def recover_kl_distill(
     log(
         f"Teacher baseline: unseen_tasks_nll={base_val_tasks['mean_nll']:.4f}, "
         f"general_probes_nll={base_val_probes['mean_nll']:.4f}, "
+        f"py_sanity={teacher_sanity.get('passed')}({teacher_sanity.get('reason')}), "
         f"cot_hygiene={teacher_cot.get('passed')}({teacher_cot.get('reason')}, "
         f"think_toks={teacher_cot.get('thinking_tokens', 0)}/{cot_max_new_tokens})"
     )
+    if not teacher_sanity.get("passed"):
+        raise RuntimeError(
+            "Python sanity probe self-check FAILED on unmodified base teacher: "
+            f"reason={teacher_sanity.get('reason')}, max_new_tokens={python_sanity_max_new_tokens}, "
+            f"raw_output={str(teacher_sanity.get('raw_output') or '')[:240]!r}. "
+            "Fix SANITY_PROMPTS/parser or increase --python-sanity-max-new-tokens."
+        )
     if enable_cot_guard and not teacher_cot.get("passed"):
         raise RuntimeError(
             "CoT hygiene probe self-check FAILED on unmodified base teacher: "
@@ -725,7 +761,11 @@ def recover_kl_distill(
     def eval_checkpoint(step_num: int, label: str) -> dict[str, Any]:
         task_res = compute_assistant_nll(student, val_task_enc)
         probe_res = compute_assistant_nll(student, val_probe_enc)
-        sanity = run_python_json_sanity_probe(student, tok)
+        sanity = run_python_json_sanity_probe(
+            student,
+            tok,
+            max_new_tokens=python_sanity_max_new_tokens,
+        )
         cot = (
             run_cot_hygiene_probe(
                 student,
@@ -744,6 +784,16 @@ def recover_kl_distill(
         general_ok = probe_res["mean_nll"] <= max_allowed_general_nll
         cot_ok = bool(cot["passed"])
         accepted = bool(sanity["passed"] and general_ok and cot_ok)
+        sanity_checks_summary = [
+            {
+                "passed": bool(c.get("passed")),
+                "reason": str(c.get("reason") or ""),
+                "gen_tokens": int(c.get("gen_tokens", 0)),
+                "truncated": bool(c.get("truncated", False)),
+                "raw_output": str(c.get("raw_output") or "")[:400],
+            }
+            for c in (sanity.get("checks") or [])
+        ]
         entry = {
             "step": step_num,
             "label": label,
@@ -752,6 +802,8 @@ def recover_kl_distill(
             "combined_nll": combined,
             "python_sanity_passed": sanity["passed"],
             "python_sanity_reason": sanity["reason"],
+            "python_sanity_raw_output": str(sanity.get("raw_output") or "")[:600],
+            "python_sanity_checks": sanity_checks_summary,
             "cot_hygiene_passed": cot_ok,
             "cot_hygiene_reason": cot["reason"],
             "cot_thinking_chars": cot.get("thinking_chars", 0),
@@ -934,6 +986,7 @@ def recover_kl_distill(
         "enable_cot_guard": enable_cot_guard,
         "min_cot_chars": min_cot_chars,
         "cot_max_new_tokens": cot_max_new_tokens,
+        "python_sanity_max_new_tokens": python_sanity_max_new_tokens,
         "use_grad_scaler": use_grad_scaler,
         "skipped_fp16_steps": skipped_fp16_steps,
         "student_device": str(student_device),
@@ -944,6 +997,7 @@ def recover_kl_distill(
         "teacher_baseline": {
             "unseen_task_nll": base_val_tasks["mean_nll"],
             "general_probe_nll": base_val_probes["mean_nll"],
+            "python_sanity": teacher_sanity,
             "cot_hygiene": teacher_cot,
         },
         "pre_recovery_baseline": step0,
@@ -969,20 +1023,22 @@ def recover_kl_distill(
     if not guard_passed and allow_rejected_export:
         log(f"WARNING: --allow-rejected-export enabled; merging rejected adapter ({merged_from}) for inspection")
 
-    log(f"Merging KL-distill LoRA adapter ({merged_from}) into pruned BF16 checkpoint on CPU")
+    save_dtype = torch.float16 if compute_dtype == torch.float16 else torch.bfloat16
+    log(f"Merging KL-distill LoRA adapter ({merged_from}) in FP32 on CPU -> saving {save_dtype}")
     base_pruned = AutoModelForCausalLM.from_pretrained(
         pruned_path,
-        torch_dtype=torch.bfloat16,
+        torch_dtype=torch.float32,
         device_map="cpu",
         trust_remote_code=True,
     )
     peft_model = PeftModel.from_pretrained(base_pruned, str(merge_adapter_dir))
     merged_model = peft_model.merge_and_unload()
+    smoke = verify_pruned_model_forward(merged_model, seq_len=32)
+    merged_model.to(save_dtype)
     merged_model.save_pretrained(merged_path, safe_serialization=True)
     tok.save_pretrained(merged_path)
     _sync_spark_checkpoint_metadata(pruned_path, merged_path)
 
-    smoke = verify_pruned_model_forward(merged_model, seq_len=32)
     del merged_model, peft_model, base_pruned
     gc.collect()
 
@@ -1305,6 +1361,7 @@ def evaluate_non_overlapping_val_nll(
     max_seq: int = 8192,
     train_all_families: bool = False,
     cot_max_new_tokens: int = COT_PROBE_MAX_NEW_TOKENS,
+    python_sanity_max_new_tokens: int = PYTHON_SANITY_MAX_NEW_TOKENS,
 ) -> dict[str, Any]:
     """Evaluate task-val families + general EN/ZH/Python/JSON probes."""
     from transformers import AutoModelForCausalLM, AutoTokenizer
@@ -1332,7 +1389,7 @@ def evaluate_non_overlapping_val_nll(
         )
         unseen = compute_assistant_nll(model, val_task_enc)
         general = compute_assistant_nll(model, val_probe_enc)
-        sanity = run_python_json_sanity_probe(model, tok)
+        sanity = run_python_json_sanity_probe(model, tok, max_new_tokens=python_sanity_max_new_tokens)
         cot = run_cot_hygiene_probe(model, tok, max_new_tokens=cot_max_new_tokens)
         del model
         gc.collect()
@@ -1654,6 +1711,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     d.add_argument("--max-general-nll-regression", type=float, default=0.15)
     d.add_argument("--min-cot-chars", type=int, default=120)
     d.add_argument("--cot-max-new-tokens", type=int, default=COT_PROBE_MAX_NEW_TOKENS)
+    d.add_argument("--python-sanity-max-new-tokens", type=int, default=PYTHON_SANITY_MAX_NEW_TOKENS)
     d.add_argument("--disable-cot-guard", action="store_true")
     d.add_argument("--allow-rejected-export", action="store_true")
     d.add_argument("--max-grad-norm", type=float, default=1.0)
@@ -1736,6 +1794,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             enable_cot_guard=not args.disable_cot_guard,
             min_cot_chars=args.min_cot_chars,
             cot_max_new_tokens=args.cot_max_new_tokens,
+            python_sanity_max_new_tokens=args.python_sanity_max_new_tokens,
             allow_rejected_export=args.allow_rejected_export,
             max_grad_norm=args.max_grad_norm,
             eval_every=args.eval_every,

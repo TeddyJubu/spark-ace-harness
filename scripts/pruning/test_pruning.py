@@ -2069,8 +2069,30 @@ def test_recovery_guard_aborts_rejected_export_unless_overridden(tmp_path, monke
     )
     sample_enc = [{"id": "s0", "family": "f", "split": "s", "input_ids": [1, 2, 3, 4, 5, 6], "assistant_mask": [0, 0, 0, 1, 1, 1], "labels": [-100, -100, -100, 4, 5, 6]}]
     monkeypatch.setattr(re_mod, "_encode_records_list", lambda *_a, **_kw: list(sample_enc))
-    # Force python_sanity to fail on every checkpoint so 0 checkpoints are accepted
-    monkeypatch.setattr(re_mod, "run_python_json_sanity_probe", lambda *_a, **_kw: {"passed": False, "reason": "syntax_error"})
+    # Teacher passes python_sanity (1st call per recover_kl_distill), student fails every checkpoint
+    sanity_calls = {"n": 0}
+
+    def _teacher_ok_student_fail(m, *_a, **_kw):
+        sanity_calls["n"] += 1
+        if isinstance(m, _FakePeftWrap):
+            return {
+                "passed": False,
+                "reason": "syntax_error",
+                "raw_output": "```python\ndef broken(\n```",
+                "checks": [
+                    {"passed": False, "reason": "syntax_error", "gen_tokens": 12, "truncated": False, "raw_output": "```python\ndef broken(\n```"}
+                ],
+            }
+        return {
+            "passed": True,
+            "reason": "ok",
+            "raw_output": "```python\nimport json\n```",
+            "checks": [
+                {"passed": True, "reason": "ok", "gen_tokens": 8, "truncated": False, "raw_output": "```python\nimport json\n```"}
+            ],
+        }
+
+    monkeypatch.setattr(re_mod, "run_python_json_sanity_probe", _teacher_ok_student_fail)
     monkeypatch.setattr(
         re_mod,
         "run_cot_hygiene_probe",
@@ -2096,6 +2118,9 @@ def test_recovery_guard_aborts_rejected_export_unless_overridden(tmp_path, monke
     assert not (merged_dir / "model.safetensors").exists()
     saved_meta = json.loads((merged_dir / "recovery_meta.json").read_text(encoding="utf-8"))
     assert saved_meta["guard_passed"] is False and saved_meta["export_skipped"] is True
+    assert saved_meta["teacher_baseline"]["python_sanity"]["passed"] is True
+    assert saved_meta["eval_history"][0]["python_sanity_raw_output"].startswith("```python")
+    assert saved_meta["eval_history"][0]["python_sanity_checks"][0]["reason"] == "syntax_error"
 
     # With allow_rejected_export=True, merge proceeds and records guard_passed=False, allow_rejected_export=True.
     meta_ov = re_mod.recover_kl_distill(
@@ -2219,6 +2244,11 @@ def test_cot_hygiene_probe_calibrated_cap_and_teacher_self_check(tmp_path, monke
     monkeypatch.setattr(re_mod, "_encode_records_list", lambda *_a, **_kw: list(sample_enc))
     monkeypatch.setattr(
         re_mod,
+        "run_python_json_sanity_probe",
+        lambda *_a, **_kw: {"passed": True, "reason": "ok", "raw_output": "import json", "checks": []},
+    )
+    monkeypatch.setattr(
+        re_mod,
         "run_cot_hygiene_probe",
         lambda *_a, **_kw: {"passed": False, "reason": "missing_closing_think_tag", "thinking_tokens": 384},
     )
@@ -2238,6 +2268,155 @@ def test_cot_hygiene_probe_calibrated_cap_and_teacher_self_check(tmp_path, monke
     assert "torch.amp.GradScaler" in re_src
     assert "scaler.unscale_(optimizer)" in re_src
     assert "p.data = p.data.float()" in re_src
+
+
+def test_python_sanity_probe_calibration_parser_teacher_self_check_and_history_logging(tmp_path, monkeypatch):
+    import inspect
+    import sys
+    import types
+
+    from scripts.pruning import colab_runner as cr
+    from scripts.pruning import distill_data as dd
+    from scripts.pruning import recover_and_export as re_mod
+
+    # 1) Calibrated token cap (>=256, fixing tight 160 cap where base used 145/160 tokens)
+    #    and explicit self-contained import wording on every prompt (fixing Attempt 13 load_config failure).
+    assert re_mod.PYTHON_SANITY_MAX_NEW_TOKENS >= 256
+    sig = inspect.signature(re_mod.run_python_json_sanity_probe)
+    assert sig.parameters["max_new_tokens"].default == re_mod.PYTHON_SANITY_MAX_NEW_TOKENS
+    assert "import" in re_mod.SANITY_SYSTEM_PROMPT.lower()
+    assert "self-contained" in re_mod.SANITY_SYSTEM_PROMPT.lower()
+    for p in re_mod.SANITY_PROMPTS:
+        assert "import" in p.lower() and "self-contained" in p.lower(), f"Underspecified sanity prompt: {p}"
+
+    # 2) Parser regression: extract_python_block strips <think>...</think> and unclosed opening fences.
+    with_think = "<think>Check `json` import first.</think>\n```python\nimport json\ndef load_config(p):\n    return json.load(open(p))\n```"
+    assert dd.check_python_sanity_output(with_think)["passed"] is True
+    unclosed_valid = "```python\nimport json\ndef load_config(path):\n    with open(path) as f:\n        return json.load(f)\n"
+    assert dd.extract_python_block(unclosed_valid).startswith("import json")
+    assert dd.check_python_sanity_output(unclosed_valid)["passed"] is True
+    unclosed_truncated = "```python\nimport json\ndef load_config(path):\n    return json.loads('unterminated"
+    trunc_res = dd.check_python_sanity_output(unclosed_truncated)
+    assert trunc_res["passed"] is False and trunc_res["reason"].startswith("syntax_error:")
+    assert not trunc_res["code"].startswith("```")
+
+    # 3) Token cap regression: a valid 175-token fenced snippet is truncated at old 160-token cap
+    #    (failing with syntax_error) and passes at default calibrated 256-token cap, with gen_tokens/truncated recorded.
+    # Build a synthetic token stream of 175 tokens: opening fence + import json + helper lines + closing fence.
+    body_lines = [f"x_{i} = {i}" for i in range(165)]
+    tok_stream = ["```python\n", "import json\n", "def load_config(path):\n"] + [f"    {ln}\n" for ln in body_lines] + [
+        "    with open(path, 'r') as f:\n",
+        "        return json.load(f)\n",
+        "```\n",
+    ]
+    assert len(tok_stream) > 160 and len(tok_stream) <= 256
+
+    class _MockPyTok:
+        eos_token_id = 0
+
+        def apply_chat_template(self, messages, **_kw):
+            return "PROMPT"
+
+        def __call__(self, _prompt, return_tensors="pt"):
+            class _Enc(dict):
+                def __init__(self):
+                    t = torch.tensor([[1, 2]], dtype=torch.long)
+                    super().__init__(input_ids=t)
+                    self.input_ids = t
+
+                def to(self, _dev):
+                    return self
+
+            return _Enc()
+
+        def decode(self, ids, skip_special_tokens=True):
+            return "".join(tok_stream[: len(ids)])
+
+    class _MockPyModel(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.p = nn.Parameter(torch.zeros(1))
+            self.config = SimpleNamespace(use_cache=True)
+
+        def generate(self, input_ids, max_new_tokens=16, **_kw):
+            n_gen = min(len(tok_stream), int(max_new_tokens))
+            gen = torch.arange(10, 10 + n_gen, dtype=torch.long).unsqueeze(0)
+            return torch.cat([input_ids, gen], dim=1)
+
+    m = _MockPyModel()
+    tok = _MockPyTok()
+    res_160 = re_mod.run_python_json_sanity_probe(m, tok, max_new_tokens=160)
+    assert res_160["checks"][0]["truncated"] is True
+    assert res_160["checks"][0]["gen_tokens"] == 160
+    assert res_160["max_new_tokens"] == 160
+
+    res_default = re_mod.run_python_json_sanity_probe(m, tok)
+    assert res_default["passed"] is True, res_default
+    assert res_default["max_new_tokens"] == re_mod.PYTHON_SANITY_MAX_NEW_TOKENS
+    assert res_default["checks"][0]["truncated"] is False
+    assert res_default["checks"][0]["gen_tokens"] == len(tok_stream)
+    assert len(res_default["raw_output"]) <= 1000
+
+    # 4) CLI flags exist on both recover_and_export.py and colab_runner.py.
+    cr_parsed = cr.build_parser().parse_args([
+        "run", "--work-dir", str(tmp_path / "w"), "--mode", "kl_distill", "--python-sanity-max-new-tokens", "320",
+    ])
+    assert cr_parsed.python_sanity_max_new_tokens == 320
+    re_parsed = re_mod.parse_args([
+        "distill", "--base-hf", str(tmp_path / "b"), "--pruned-dir", str(tmp_path / "p"),
+        "--train-data", str(tmp_path / "tr.jsonl"), "--val-data", str(tmp_path / "va.jsonl"),
+        "--adapter-dir", str(tmp_path / "a"), "--merged-dir", str(tmp_path / "m"),
+        "--python-sanity-max-new-tokens", "320",
+    ])
+    assert re_parsed.python_sanity_max_new_tokens == 320
+
+    # 5) Teacher baseline self-check: recover_kl_distill fails fast BEFORE loading student if base teacher fails python_sanity.
+    cfg = TinySpark2_5Config(intermediate_size=256, num_hidden_layers=2, layer_types=["sliding_attention", "full_attention"])
+    fake_tf = types.ModuleType("transformers")
+    fake_tf.AutoModelForCausalLM = SimpleNamespace(from_pretrained=lambda *_a, **_kw: TinySparkForCausalLM(cfg))  # type: ignore[attr-defined]
+    fake_tf.AutoTokenizer = SimpleNamespace(from_pretrained=lambda *_a, **_kw: SimpleNamespace(chat_template="x", eos_token_id=1))  # type: ignore[attr-defined]
+    fake_tf.get_cosine_schedule_with_warmup = lambda opt, **_kw: opt  # type: ignore[attr-defined]
+    fake_peft = types.ModuleType("peft")
+    fake_peft.LoraConfig = object  # type: ignore[attr-defined]
+    fake_peft.PeftModel = object  # type: ignore[attr-defined]
+    fake_peft.get_peft_model = lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("Must fail before loading student"))  # type: ignore[attr-defined]
+
+    monkeypatch.setitem(sys.modules, "transformers", fake_tf)
+    monkeypatch.setitem(sys.modules, "peft", fake_peft)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    monkeypatch.setattr(
+        re_mod,
+        "build_non_overlapping_split",
+        lambda *_a, **_kw: {
+            "train_task_rows": [{"id": "t0", "family": "f1", "messages": []}],
+            "general_distill_rows": [],
+            "val_task_rows": [{"id": "vt0", "family": "f2", "messages": []}],
+            "general_val_probes": [{"id": "vp0", "family": "gp", "messages": []}],
+            "leakage_report": {"exact_duplicate_count": 0, "max_similarity": 0.1, "passed": True},
+        },
+    )
+    sample_enc = [{"id": "s0", "family": "f", "split": "s", "input_ids": [1, 2, 3, 4], "assistant_mask": [0, 0, 1, 1], "labels": [-100, -100, 3, 4]}]
+    monkeypatch.setattr(re_mod, "_encode_records_list", lambda *_a, **_kw: list(sample_enc))
+    monkeypatch.setattr(
+        re_mod,
+        "run_python_json_sanity_probe",
+        lambda *_a, **_kw: {"passed": False, "reason": "missing_valid_json_import", "raw_output": "def load_config(path): return json.load(open(path))", "checks": []},
+    )
+    monkeypatch.setattr(
+        re_mod,
+        "run_cot_hygiene_probe",
+        lambda *_a, **_kw: {"passed": True, "reason": "ok", "thinking_tokens": 200},
+    )
+    with pytest.raises(RuntimeError, match="Python sanity probe self-check FAILED on unmodified base teacher"):
+        re_mod.recover_kl_distill(
+            tmp_path / "b",
+            tmp_path / "p",
+            tmp_path / "tr.jsonl",
+            tmp_path / "va.jsonl",
+            tmp_path / "a",
+            tmp_path / "m",
+            enable_cot_guard=True,
+        )
 
 
 

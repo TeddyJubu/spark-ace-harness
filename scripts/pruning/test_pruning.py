@@ -2419,6 +2419,172 @@ def test_python_sanity_probe_calibration_parser_teacher_self_check_and_history_l
         )
 
 
+def test_pure_kl_alpha_1_0_and_ffn6144_support(tmp_path, monkeypatch):
+    import sys
+    import types
+
+    from scripts.pruning import colab_runner as cr
+    from scripts.pruning import recover_and_export as re_mod
+
+    # 1) ffn6144 (24x256) passes Q4_K alignment and size gate on Spark-X2.6-1.7B config.
+    full_cfg = SimpleNamespace(
+        hidden_size=2048,
+        intermediate_size=6656,
+        num_hidden_layers=28,
+        num_attention_heads=8,
+        num_key_value_heads=2,
+        head_dim=256,
+        vocab_size=131072,
+        tie_word_embeddings=True,
+        headwise_attn_output_gate=True,
+        layer_types=["full_attention" if i % 4 == 3 else "sliding_attention" for i in range(28)],
+    )
+    plan_6144 = validate_pruning_plan(full_cfg, target_intermediate_size=6144, drop_swa_layers=0)
+    assert plan_6144.target_intermediate_size == 6144
+    assert plan_6144.target_num_layers == 28
+    est_6144 = estimate_param_and_gguf_bytes(full_cfg, target_intermediate_size=6144, target_num_layers=28)
+    assert est_6144.pruned_params == 1_619_576_832
+    assert est_6144.param_reduction_pct == 5.16
+    assert est_6144.passes_size_gate is True
+    assert est_6144.estimated_pruned_q4km_bytes < BASE_Q4_K_M_BYTES
+
+    # 2) CLI parsers accept --alpha-kl-task 1.0 and --target-intermediate-size 6144.
+    cr_args = cr.build_parser().parse_args([
+        "run", "--work-dir", str(tmp_path / "w"), "--mode", "kl_distill",
+        "--target-intermediate-size", "6144", "--alpha-kl-task", "1.0",
+    ])
+    assert cr_args.target_intermediate_size == 6144
+    assert cr_args.alpha_kl_task == 1.0
+    re_args = re_mod.parse_args([
+        "distill", "--base-hf", str(tmp_path / "b"), "--pruned-dir", str(tmp_path / "p"),
+        "--train-data", str(tmp_path / "tr.jsonl"), "--val-data", str(tmp_path / "va.jsonl"),
+        "--adapter-dir", str(tmp_path / "a"), "--merged-dir", str(tmp_path / "m"),
+        "--alpha-kl-task", "1.0",
+    ])
+    assert re_args.alpha_kl_task == 1.0
+
+    # 3) compute_distill_step_loss with alpha_kl=1.0 ignores labels (0% synthetic CE).
+    torch.manual_seed(7)
+    s_logits = torch.randn(1, 8, 32, requires_grad=True)
+    t_logits = torch.randn(1, 8, 32)
+    labels = torch.tensor([[-100, -100, 1, 2, 3, 4, 5, 6]], dtype=torch.long)
+    loss_pure, m_pure = compute_distill_step_loss(s_logits, t_logits, labels=labels, temperature=2.0, alpha_kl=1.0)
+    assert m_pure["ce_loss"] == 0.0
+    assert math.isclose(m_pure["loss"], m_pure["kl_loss"], rel_tol=1e-6)
+    loss_pure.backward()
+    assert s_logits.grad is not None and torch.isfinite(s_logits.grad).all()
+
+    # 4) recover_kl_distill(..., alpha_kl_task=1.0) runs cleanly with labels=None on every row and ce_count=0.
+    cfg = TinySpark2_5Config(intermediate_size=256, num_hidden_layers=2, layer_types=["sliding_attention", "full_attention"])
+    seen_labels: list[object] = []
+    orig_step_loss = re_mod.compute_distill_step_loss
+
+    def _spy_step_loss(sl, tl, labels=None, **kw):
+        seen_labels.append(labels)
+        return orig_step_loss(sl, tl, labels=labels, **kw)
+
+    class _FakePeftWrap(nn.Module):
+        def __init__(self, inner):
+            super().__init__()
+            self.inner = inner
+            self.config = inner.config
+
+        def enable_input_require_grads(self):
+            pass
+
+        def forward(self, **kw):
+            return self.inner(**kw)
+
+        def save_pretrained(self, dst, **_kw):
+            Path(dst).mkdir(parents=True, exist_ok=True)
+            (Path(dst) / "adapter_model.safetensors").write_bytes(b"ok")
+
+        def merge_and_unload(self):
+            return self.inner
+
+    class _FakeModel(TinySparkForCausalLM):
+        def gradient_checkpointing_enable(self):
+            pass
+
+        def enable_input_require_grads(self):
+            pass
+
+        def save_pretrained(self, dst, **_kw):
+            Path(dst).mkdir(parents=True, exist_ok=True)
+            (Path(dst) / "config.json").write_text(json.dumps(self.config.to_dict()), encoding="utf-8")
+
+    class _FakeTok:
+        chat_template = "x"
+        eos_token_id = 1
+
+        def save_pretrained(self, dst):
+            Path(dst).mkdir(parents=True, exist_ok=True)
+
+    fake_tf = types.ModuleType("transformers")
+    fake_tf.AutoModelForCausalLM = SimpleNamespace(from_pretrained=lambda *_a, **_kw: _FakeModel(cfg))  # type: ignore[attr-defined]
+    fake_tf.AutoTokenizer = SimpleNamespace(from_pretrained=lambda *_a, **_kw: _FakeTok())  # type: ignore[attr-defined]
+
+    class _DummySched:
+        def step(self):
+            pass
+
+        def get_last_lr(self):
+            return [4e-5]
+
+    fake_tf.get_cosine_schedule_with_warmup = lambda *_a, **_kw: _DummySched()  # type: ignore[attr-defined]
+    fake_peft = types.ModuleType("peft")
+    fake_peft.LoraConfig = lambda **_kw: SimpleNamespace(**_kw)  # type: ignore[attr-defined]
+    fake_peft.get_peft_model = lambda m, _c: _FakePeftWrap(m)  # type: ignore[attr-defined]
+    fake_peft.PeftModel = SimpleNamespace(from_pretrained=lambda m, _d: _FakePeftWrap(m))  # type: ignore[attr-defined]
+
+    monkeypatch.setitem(sys.modules, "transformers", fake_tf)
+    monkeypatch.setitem(sys.modules, "peft", fake_peft)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    monkeypatch.setattr(re_mod, "compute_distill_step_loss", _spy_step_loss)
+    monkeypatch.setattr(
+        re_mod,
+        "build_non_overlapping_split",
+        lambda *_a, **_kw: {
+            "train_task_rows": [{"id": "t0", "family": "f1", "messages": [{"role": "assistant", "reasoning_content": "think", "content": "ok"}]}],
+            "general_distill_rows": [{"id": "g0", "family": "gen", "messages": []}],
+            "val_task_rows": [{"id": "vt0", "family": "f2", "messages": []}],
+            "general_val_probes": [{"id": "vp0", "family": "gp", "messages": []}],
+            "leakage_report": {"exact_duplicate_count": 0, "max_similarity": 0.1, "passed": True},
+        },
+    )
+    sample_enc = [{"id": "s0", "family": "f", "split": "s", "input_ids": [1, 2, 3, 4], "assistant_mask": [0, 0, 1, 1], "labels": [-100, -100, 3, 4]}]
+    monkeypatch.setattr(re_mod, "_encode_records_list", lambda *_a, **_kw: list(sample_enc))
+    monkeypatch.setattr(
+        re_mod,
+        "run_python_json_sanity_probe",
+        lambda *_a, **_kw: {"passed": True, "reason": "ok", "code": "import json", "raw_output": "import json", "checks": []},
+    )
+    monkeypatch.setattr(
+        re_mod,
+        "run_cot_hygiene_probe",
+        lambda *_a, **_kw: {"passed": True, "reason": "ok", "thinking_chars": 200, "thinking_tokens": 50},
+    )
+
+    pruned_dir = tmp_path / "pruned_kl1"
+    pruned_dir.mkdir()
+    merged_dir = tmp_path / "merged_kl1"
+    meta = re_mod.recover_kl_distill(
+        tmp_path / "base_kl1",
+        pruned_dir,
+        tmp_path / "tr.jsonl",
+        tmp_path / "va.jsonl",
+        tmp_path / "adapter_kl1",
+        merged_dir,
+        epochs=1.0,
+        grad_accum=2,
+        alpha_kl_task=1.0,
+    )
+    assert meta["alpha_kl_task"] == 1.0
+    assert meta["guard_passed"] is True
+    assert len(seen_labels) == 2 and all(lb is None for lb in seen_labels)
+
+
+
 
 
 

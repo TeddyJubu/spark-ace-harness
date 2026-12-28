@@ -230,7 +230,9 @@ pnpm install --frozen-lockfile
 pnpm web
 ```
 
-First launch automatically fetches the prebuilt inference runtime and opens the local web UI. Download or import a GGUF in **Settings → Models** to start using the local agent and the sidebar **Text Redaction** workspace.
+On macOS ARM64 and Windows x64, first launch fetches the prebuilt inference runtime and opens the local web UI. Download or import a GGUF in **Settings → Models** to start using the local agent and the sidebar **Text Redaction** workspace.
+
+The [current runtime targets](docs/RELEASING.md) cover macOS ARM64 and Windows x64. On Linux x64, the web UI may open and download a model before activation reports a missing `resources/local-model/runtime/linux-x64/runtime-manifest.json`. Use one of the published targets for the local-model steps above.
 
 <br/>
 

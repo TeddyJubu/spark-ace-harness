@@ -230,7 +230,9 @@ pnpm install --frozen-lockfile
 pnpm web
 ```
 
-首次启动会自动拉取预编译推理引擎并打开本机界面，在「设置 → 模型」下载或导入 GGUF 即可使用本地 Agent 与侧栏「文本脱敏」工作台。
+在 macOS ARM64 和 Windows x64 上，首次启动会拉取预编译推理引擎并打开本机界面。在「设置 → 模型」下载或导入 GGUF 即可使用本地 Agent 与侧栏「文本脱敏」工作台。
+
+[当前推理运行时](docs/RELEASING.md) 支持 macOS ARM64 和 Windows x64。Linux x64 上网页界面可能打开并下载模型，启用时可能提示缺少 `resources/local-model/runtime/linux-x64/runtime-manifest.json`。要按上述步骤使用本地模型，请选择已有运行时发行包的平台。
 
 <br/>
 

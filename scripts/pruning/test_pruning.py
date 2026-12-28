@@ -2584,6 +2584,27 @@ def test_pure_kl_alpha_1_0_and_ffn6144_support(tmp_path, monkeypatch):
     assert len(seen_labels) == 2 and all(lb is None for lb in seen_labels)
 
 
+def test_colab_bench_seed_passthrough_and_wrapt_isolation(tmp_path):
+    from scripts.pruning import colab_bench as cb
+
+    # Default build_llama_server_cmd omits --seed; passing seed=101 appends it cleanly.
+    cmd_default = build_llama_server_cmd("/bin/llama-server", "/tmp/m.gguf", port=18080)
+    assert "--seed" not in cmd_default
+    cmd_seeded = build_llama_server_cmd("/bin/llama-server", "/tmp/m.gguf", port=18080, seed=101)
+    idx = cmd_seeded.index("--seed")
+    assert cmd_seeded[idx + 1] == "101"
+
+    parsed = cb.parse_args(["run", "--work-dir", str(tmp_path / "w"), "--seed", "202"])
+    assert parsed.seed == 202
+    parsed_none = cb.parse_args(["run", "--work-dir", str(tmp_path / "w")])
+    assert parsed_none.seed is None
+
+    cb_src = (Path(__file__).resolve().parent / "colab_bench.py").read_text(encoding="utf-8")
+    assert "seed=args.seed" in cb_src
+    assert '"PYTHONNOUSERSITE": "1"' in cb_src
+    assert 'env.pop("PYTHONSTARTUP", None)' in cb_src
+
+
 
 
 

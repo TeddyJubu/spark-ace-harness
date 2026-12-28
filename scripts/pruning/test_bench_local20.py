@@ -249,6 +249,37 @@ def test_parse_server_log_and_hygiene_metrics():
     assert hyg["inputs_intact"] is True
 
 
+def test_length_4096_stop_detected_from_server_log_on_timeout():
+    # Regression test for Chunk 1 server-attempt14-fm-03.log: task 293 hit 4096 tokens
+    # and released its slot, then task 4392 timed out before steps_detail recorded step 3.
+    log_text = (
+        "3.02.246 I slot print_timing: id  0 | task 293 | prompt eval time =    2333.82 ms /  1127 tokens (    2.07 ms per token,   482.90 tokens per second)\n"
+        "3.02.246 I slot print_timing: id  0 | task 293 |        eval time =  144718.31 ms /  4096 tokens (   35.34 ms per token,    28.30 tokens per second)\n"
+        "3.33.876 W srv          stop: cancel task, id_task = 4392\n"
+    )
+    srv = b20.parse_server_log_metrics(log_text)
+    assert srv["server_length_4096_evals"] == 1
+    assert srv["server_cancels"] == 1
+
+    # No step in summary has stop_reason="length" (timeout dropped step 3), yet metric must be 1.
+    summary = {
+        "token_totals": {"input": 8577, "output": 282, "cache_read": 7868, "cache_write": 0},
+        "steps": [
+            {"stop_reason": "toolUse", "usage": {"input": 8045, "cache_read": 0}},
+            {"stop_reason": "toolUse", "usage": {"input": 532, "cache_read": 7868}},
+        ],
+    }
+    hyg = b20.extract_hygiene_metrics({"gatewayWarnings": []}, summary, log_text, "", inputs_intact=True)
+    assert hyg["length_4096_stops"] == 1
+    assert hyg["server_cancels"] == 1
+    assert hyg["cache_read_pct"] == 47.8
+    assert hyg["warm_cache_read_pct"] == 93.7
+
+    # Also verify non-limit eval (e.g. 4076 tokens) is NOT counted as a 4096 length stop.
+    log_4076 = "2.47.587 I slot print_timing: id  0 | task 365 |        eval time =  134669.30 ms /  4076 tokens (   33.05 ms per token,    30.26 tokens per second)\n"
+    assert b20.parse_server_log_metrics(log_4076)["server_length_4096_evals"] == 0
+
+
 def test_summarize_merges_chunks_and_renders_markdown(tmp_path: Path):
     c1 = tmp_path / "chunk1"
     c2 = tmp_path / "chunk2"

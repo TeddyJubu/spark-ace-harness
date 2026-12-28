@@ -2512,11 +2512,12 @@ _TIMING_RE = re.compile(
 )
 
 
-def parse_server_log_metrics(log_text: str) -> dict[str, Any]:
-    """Parse llama-server log for cancels, prompt tok/s, and decode tok/s."""
+def parse_server_log_metrics(log_text: str, output_limit: int = 4096) -> dict[str, Any]:
+    """Parse llama-server log for cancels, length-limit evals, prompt tok/s, and decode tok/s."""
     cancels = log_text.count("cancel task")
     prompt_ms = prompt_toks = 0.0
     decode_ms = decode_toks = 0.0
+    length_limit_evals = 0
     prompt_tps_samples: list[float] = []
     decode_tps_samples: list[float] = []
     for m in _TIMING_RE.finditer(log_text):
@@ -2532,12 +2533,17 @@ def parse_server_log_metrics(log_text: str) -> dict[str, Any]:
             decode_ms += ms
             decode_toks += tok
             decode_tps_samples.append(tps)
+            if int(tok) >= output_limit:
+                length_limit_evals += 1
     prompt_tps = round(prompt_toks / (prompt_ms / 1000.0), 2) if prompt_ms > 0 else None
     decode_tps = round(decode_toks / (decode_ms / 1000.0), 2) if decode_ms > 0 else None
     return {
         "server_cancels": cancels,
+        "server_length_4096_evals": length_limit_evals,
         "prompt_tokens_timed": int(prompt_toks),
         "decode_tokens_timed": int(decode_toks),
+        "prompt_eval_s": round(prompt_ms / 1000.0, 2),
+        "decode_eval_s": round(decode_ms / 1000.0, 2),
         "prompt_tps": prompt_tps,
         "decode_tps": decode_tps,
         "timing_entries": len(decode_tps_samples),
@@ -2550,16 +2556,18 @@ def extract_hygiene_metrics(
     server_log_text: str,
     bridge_stderr: str,
     inputs_intact: bool,
+    output_limit: int = 4096,
 ) -> dict[str, Any]:
     """Extract trace hygiene indicators for one task execution."""
-    srv = parse_server_log_metrics(server_log_text)
-    length_stops = 0
+    srv = parse_server_log_metrics(server_log_text, output_limit=output_limit)
+    trace_length_stops = 0
     think_close_leaks = 0
     think_eq_text_echoes = 0
     wrapt_hits = bridge_stderr.count("No module named 'wrapt'")
-    for step in summary.get("steps") or []:
+    steps = summary.get("steps") or []
+    for step in steps:
         if step.get("stop_reason") == "length":
-            length_stops += 1
+            trace_length_stops += 1
         thinking = str(step.get("thinking") or "")
         text = str(step.get("text") or "")
         if "</think>" in text:
@@ -2570,6 +2578,16 @@ def extract_hygiene_metrics(
             res = tc.get("result") or {}
             out_txt = str(res.get("output") or "")
             wrapt_hits += out_txt.count("No module named 'wrapt'")
+    # On timeout, a completed 4096-token generation may have released its slot before
+    # the next turn timed out and before steps_detail recorded stop_reason="length".
+    length_stops = max(trace_length_stops, srv["server_length_4096_evals"])
+    totals = summary.get("token_totals") or {}
+    in_tot = int(totals.get("input") or 0)
+    cr_tot = int(totals.get("cache_read") or 0)
+    cache_read_pct = round(100.0 * cr_tot / (in_tot + cr_tot), 1) if (in_tot + cr_tot) > 0 else None
+    warm_in = sum(int((s.get("usage") or {}).get("input") or 0) for s in steps[1:])
+    warm_cr = sum(int((s.get("usage") or {}).get("cache_read") or 0) for s in steps[1:])
+    warm_cache_read_pct = round(100.0 * warm_cr / (warm_in + warm_cr), 1) if (warm_in + warm_cr) > 0 else None
     gateway_warnings = raw.get("gatewayWarnings") or []
     rep_truncs = sum(
         1
@@ -2586,6 +2604,10 @@ def extract_hygiene_metrics(
         "inputs_intact": bool(inputs_intact),
         "prompt_tps": srv["prompt_tps"],
         "decode_tps": srv["decode_tps"],
+        "prompt_eval_s": srv["prompt_eval_s"],
+        "decode_eval_s": srv["decode_eval_s"],
+        "cache_read_pct": cache_read_pct,
+        "warm_cache_read_pct": warm_cache_read_pct,
     }
 
 
@@ -2696,6 +2718,9 @@ def run_single_model_task(
     wall_ms: int,
     max_steps: int,
     timeout: int,
+    ctx_size: int = 32768,
+    kv_cache: str = "f16",
+    output_limit: int = 4096,
     out_dir: Path,
 ) -> dict[str, Any]:
     if not _port_is_free(port):
@@ -2711,8 +2736,8 @@ def run_single_model_task(
         "--alias", "spark-x2.6-1.7b",
         "--host", "127.0.0.1",
         "--port", str(port),
-        "--ctx-size", "32768",
-        "--n-predict", "2048",
+        "--ctx-size", str(ctx_size),
+        "--n-predict", str(output_limit),
         "--parallel", "1",
         "--gpu-layers", "99",
         "--flash-attn", "on",
@@ -2724,6 +2749,8 @@ def run_single_model_task(
         "--top-k", str(top_k),
         "--presence-penalty", str(presence_penalty),
     ]
+    if kv_cache == "q8_0":
+        cmd.extend(["--cache-type-k", "q8_0", "--cache-type-v", "q8_0"])
     gguf_bytes = model_path.stat().st_size
     peak_rss_mib = 0.0
     server_log_text = ""
@@ -2746,8 +2773,8 @@ def run_single_model_task(
             "SPARK_PYTHON": str(spark_python),
             "SPARK_BASE_URL": f"http://127.0.0.1:{port}/v1",
             "SPARK_MODEL_ID": "spark-x2.6-1.7b",
-            "SPARK_CONTEXT_WINDOW": "32768",
-            "SPARK_OUTPUT_LIMIT": "4096",
+            "SPARK_CONTEXT_WINDOW": str(ctx_size),
+            "SPARK_OUTPUT_LIMIT": str(output_limit),
             "SPARK_WALL_MS": str(wall_ms),
             "SPARK_MAX_STEPS": str(max_steps),
             "SPARK_MAX_TOKENS": "600000",
@@ -2807,7 +2834,9 @@ def run_single_model_task(
         reason = "pass" if passed else (v_reason if not v_ok else f"status:{raw.get('status')}")
 
         summary = extract_trace_summary(raw)
-        hygiene = extract_hygiene_metrics(raw, summary, server_log_text, bridge_stderr, inputs_intact)
+        hygiene = extract_hygiene_metrics(
+            raw, summary, server_log_text, bridge_stderr, inputs_intact, output_limit=output_limit
+        )
 
         row: dict[str, Any] = {
             "task_id": task.task_id,
@@ -3068,6 +3097,8 @@ def cmd_run(args: argparse.Namespace) -> None:
                         wall_ms=args.wall_ms,
                         max_steps=args.max_steps,
                         timeout=args.timeout,
+                        ctx_size=args.ctx_size,
+                        kv_cache=args.kv_cache,
                         out_dir=out_dir,
                     )
                     all_rows.append(row)
@@ -3131,6 +3162,8 @@ def build_parser() -> argparse.ArgumentParser:
     pr.add_argument("--top-p", type=float, default=0.95)
     pr.add_argument("--top-k", type=int, default=20)
     pr.add_argument("--presence-penalty", type=float, default=0.5)
+    pr.add_argument("--ctx-size", type=int, default=32768, help="llama-server context size (default 32768)")
+    pr.add_argument("--kv-cache", choices=("f16", "q8_0"), default="f16", help="KV cache type (default f16; q8_0 was slower on M5 Metal)")
     pr.add_argument("--wall-ms", type=int, default=180000)
     pr.add_argument("--max-steps", type=int, default=35)
     pr.add_argument("--timeout", type=int, default=210)

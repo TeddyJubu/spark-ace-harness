@@ -360,6 +360,7 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--max-steps", type=int, default=35)
     r.add_argument("--timeout", type=int, default=270)
     r.add_argument("--port", type=int, default=18080)
+    r.add_argument("--seed", type=int, default=None, help="Optional llama-server --seed for reproducible repeated passes")
     r.add_argument("--trace-dir", default="", help="Optional directory to dump full per-task traces + verifier diffs")
     return ap
 
@@ -403,12 +404,16 @@ def main(argv: Sequence[str] | None = None) -> None:
 
     from scripts.pruning.recover_and_export import build_llama_server_cmd
 
-    report: dict[str, Any] = {"models": {}, "started_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
+    report: dict[str, Any] = {
+        "models": {},
+        "seed": args.seed,
+        "started_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+    }
     venv_py = repo / ".bench-venv" / "bin" / "python"
     for name, gguf in models:
         out_jsonl = work / f"macbench-{name}.jsonl"
         server_log = work / f"server-{name}.log"
-        cmd = build_llama_server_cmd(server, gguf, port=args.port)
+        cmd = build_llama_server_cmd(server, gguf, port=args.port, seed=args.seed)
         log(f"Starting llama-server for {name}: {gguf}")
         with server_log.open("w", encoding="utf-8") as lf:
             proc = subprocess.Popen(cmd, stdout=lf, stderr=subprocess.STDOUT, text=True)
@@ -416,6 +421,7 @@ def main(argv: Sequence[str] | None = None) -> None:
                 wait_health(args.port, proc)
                 env = os.environ.copy()
                 env.update({
+                    "PYTHONNOUSERSITE": "1",
                     "SPARK_ENTRY": str(repo / "packages/core/src/engine/engine.js"),
                     "SPARK_RESOURCES": str(repo / "resources"),
                     "SPARK_PYTHON": str(repo / ".bench-venv"),
@@ -424,6 +430,7 @@ def main(argv: Sequence[str] | None = None) -> None:
                 })
                 env.pop("PYTHONPATH", None)
                 env.pop("PYTHONHOME", None)
+                env.pop("PYTHONSTARTUP", None)
                 t0 = time.monotonic()
                 bench_cmd = [
                     str(venv_py), str(repo / "scripts/pruning/bench_mac_admin.py"), name, str(out_jsonl),
@@ -445,6 +452,7 @@ def main(argv: Sequence[str] | None = None) -> None:
                     "elapsed_seconds": round(time.monotonic() - t0, 2),
                     "passed": passed,
                     "total": len(rows),
+                    "seed": args.seed,
                     "rows": rows,
                     "cancels": server_log.read_text(encoding="utf-8", errors="ignore").count("cancel task"),
                     **({"trace_dir": str(Path(args.trace_dir).expanduser().resolve() / name)} if args.trace_dir else {}),

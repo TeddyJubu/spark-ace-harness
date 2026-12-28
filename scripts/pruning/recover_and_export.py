@@ -1495,9 +1495,10 @@ def build_llama_server_cmd(
     n_predict: int = 2048,
     gpu_layers: int = 99,
     cache_ram_mib: int = 2048,
+    seed: int | None = None,
 ) -> list[str]:
     """Construct fast CUDA llama-server invocation for Spark2_5 GGUF inference."""
-    return [
+    cmd = [
         str(llama_server_bin),
         "--model", str(gguf_path),
         "--alias", model_id,
@@ -1514,6 +1515,9 @@ def build_llama_server_cmd(
         "--top-k", "20",
         "--cache-ram", str(cache_ram_mib),
     ]
+    if seed is not None:
+        cmd.extend(["--seed", str(seed)])
+    return cmd
 
 
 def _wait_server_health(port: int, proc: subprocess.Popen[str], timeout_sec: int = 120) -> None:

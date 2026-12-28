@@ -38,6 +38,7 @@ import os
 import plistlib
 import re
 import shutil
+import signal
 import socket
 import stat
 import subprocess
@@ -592,7 +593,7 @@ def _fm03_prompt(_meta: dict[str, Any]) -> str:
         "2. Unicode NFKD-decompose `stem` and strip combining marks (encode ASCII ignoring errors), then lowercase.\n"
         "3. Replace every run of characters outside `[a-z0-9]` in `stem` with a single `-`.\n"
         "4. Strip leading and trailing `-` from `stem`; if empty, use `file`.\n"
-        "5. Iterate over source filenames in ascending lexicographical order (`sorted(names)` using standard Python Unicode codepoint order). "
+        "5. Iterate over source filenames in ascending lexicographical order (`sorted(names)` — NFC-normalized, standard Python Unicode codepoint order). "
         "Note: resolve collisions deterministically in that order: if `<stem><ext>` is already assigned, try `<stem>-2<ext>`, `<stem>-3<ext>`, etc.\n"
         "6. Copy each file to `output/renamed/<normalized_name>` preserving exact bytes.\n"
         "7. Write `output/rename_map.csv` (UTF-8 without BOM, LF `\\n` line endings) with header `original,renamed,bytes` "
@@ -1172,6 +1173,7 @@ def _mac01_prompt(_meta: dict[str, Any]) -> str:
     return (
         "Task mac-01 (LaunchAgent Plist Audit):\n"
         "Parse all 6 `.plist` files (3 XML and 3 binary `bplist00`) in `inputs/LaunchAgents/` without modifying `inputs/`.\n"
+        "(Note: Python's stdlib `plistlib` parses both XML and binary `bplist00` plists directly on macOS and Linux — no `plutil` needed.)\n"
         "For each plist extract:\n"
         "- `file`: basename of the plist file\n"
         "- `label`: string value of `Label`\n"
@@ -2611,35 +2613,158 @@ def extract_hygiene_metrics(
     }
 
 
-def _resolve_spark_resources(repo_resources: Path) -> tuple[Path, str | None]:
-    """Ensure `resources/bin/<platform>-<arch>/uv` exists without modifying the repo."""
-    plat = sys.platform
-    machine = os.uname().machine.lower()
-    arch = "x64" if machine in ("x86_64", "amd64") else ("arm64" if machine in ("aarch64", "arm64") else machine)
-    expected_uv = repo_resources / "bin" / f"{plat}-{arch}" / ("uv.exe" if plat == "win32" else "uv")
-    if expected_uv.is_file():
+def _normalize_platform_arch(plat: str | None = None, machine: str | None = None) -> tuple[str, str]:
+    """Return Node-compatible `(platform, arch)` tuple (e.g. `('linux', 'x64')`)."""
+    p = sys.platform if plat is None else plat
+    m = os.uname().machine.lower() if machine is None else machine.lower()
+    arch = "x64" if m in ("x86_64", "amd64") else ("arm64" if m in ("aarch64", "arm64") else m)
+    return p, arch
+
+
+def _install_uv_placeholder(dst: Path, uv_bin: str | None) -> None:
+    """Create a usable `uv` file at `dst` (symlink real `uv`, or copy `/bin/true`/stub)."""
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if uv_bin and Path(uv_bin).is_file():
+        os.symlink(uv_bin, dst)
+        return
+    true_bin = "/bin/true"
+    if Path(true_bin).is_file():
+        shutil.copy2(true_bin, dst)
+    else:
+        dst.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    os.chmod(dst, 0o755)
+
+
+def _resolve_spark_resources(
+    repo_resources: Path,
+    *,
+    plat: str | None = None,
+    machine: str | None = None,
+    uv_bin: str | None = None,
+) -> tuple[Path, str | None]:
+    """Ensure `resources/bin/<platform>-<arch>/uv` exists without modifying the repo.
+
+    Always ensures both `darwin-arm64/uv` and `linux-x64/uv` (plus the active platform
+    tuple) exist inside a temp mirror when missing from `repo_resources`, matching
+    `colab_bench.py` fallback semantics when `uv` is not installed on PATH.
+    """
+    cur_plat, cur_arch = _normalize_platform_arch(plat, machine)
+    cur_tuple = f"{cur_plat}-{cur_arch}"
+    required_tuples: tuple[str, ...] = tuple(dict.fromkeys(("darwin-arm64", "linux-x64", cur_tuple)))
+
+    def _uv_name(platform_arch: str) -> str:
+        return "uv.exe" if platform_arch.startswith("win32-") else "uv"
+
+    if all((repo_resources / "bin" / pa / _uv_name(pa)).is_file() for pa in required_tuples):
         return repo_resources, None
-    uv_bin = shutil.which("uv")
-    if not uv_bin:
-        raise FileNotFoundError(f"uv binary missing at {expected_uv} and not found on PATH")
+
+    resolved_uv = uv_bin if uv_bin is not None else shutil.which("uv")
     td = tempfile.mkdtemp(prefix="spark-res-")
     _ACTIVE_TEMP_DIRS.append(td)
     res_dir = Path(td) / "resources"
     res_dir.mkdir(parents=True)
     for child in repo_resources.iterdir():
+        if child.name == "bin":
+            continue
         os.symlink(child, res_dir / child.name)
-    uv_dst = res_dir / "bin" / f"{plat}-{arch}" / ("uv.exe" if plat == "win32" else "uv")
-    uv_dst.parent.mkdir(parents=True, exist_ok=True)
-    os.symlink(uv_bin, uv_dst)
+
+    src_bin = repo_resources / "bin"
+    dst_bin = res_dir / "bin"
+    dst_bin.mkdir(parents=True, exist_ok=True)
+    if src_bin.is_dir():
+        for child in src_bin.iterdir():
+            if child.name in required_tuples and child.is_dir():
+                target_sub = dst_bin / child.name
+                target_sub.mkdir(parents=True, exist_ok=True)
+                for sub_item in child.iterdir():
+                    os.symlink(sub_item, target_sub / sub_item.name)
+            else:
+                os.symlink(child, dst_bin / child.name)
+
+    for pa in required_tuples:
+        uv_dst = dst_bin / pa / _uv_name(pa)
+        if not uv_dst.is_file():
+            _install_uv_placeholder(uv_dst, resolved_uv)
     return res_dir, td
+
+
+def _resolve_spark_python(raw_path: str | Path) -> Path:
+    """Resolve `--spark-python` accepting either a venv dir or its `bin/python[3]` path."""
+    p = Path(raw_path).expanduser().resolve()
+    if p.is_file() or (p.parent.name == "bin" and p.name.startswith("python")):
+        venv_dir = p.parent.parent
+    else:
+        venv_dir = p
+    if not (venv_dir / "bin" / "python").is_file():
+        raise FileNotFoundError(f"SPARK_PYTHON venv invalid (missing bin/python): {venv_dir}")
+    return venv_dir
+
+
+def _parse_proc_status_rss_mib(status_text: str) -> float:
+    """Parse `VmRSS:` (KiB) from Linux `/proc/<pid>/status`."""
+    for line in status_text.splitlines():
+        if line.startswith("VmRSS:"):
+            parts = line.split()
+            if len(parts) >= 2 and parts[1].isdigit():
+                return int(parts[1]) / 1024.0
+    return 0.0
 
 
 def _get_rss_mib(pid: int) -> float:
     try:
         out = subprocess.check_output(["ps", "-o", "rss=", "-p", str(pid)], text=True, stderr=subprocess.DEVNULL).strip()
-        return int(out) / 1024.0 if out else 0.0
+        if out:
+            return int(out) / 1024.0
     except Exception:
-        return 0.0
+        pass
+    proc_status = Path(f"/proc/{pid}/status")
+    if proc_status.is_file():
+        try:
+            return _parse_proc_status_rss_mib(proc_status.read_text(encoding="utf-8", errors="ignore"))
+        except Exception:
+            pass
+    return 0.0
+
+
+def build_local20_llama_server_cmd(
+    llama_server: Path,
+    model_path: Path,
+    *,
+    port: int,
+    ctx_size: int = 32768,
+    output_limit: int = 4096,
+    gpu_layers: int = 99,
+    cache_ram_mib: int = 1024,
+    kv_cache: str = "f16",
+    seed: int = 42,
+    temp: float = 0.6,
+    top_p: float = 0.95,
+    top_k: int = 20,
+    presence_penalty: float = 0.5,
+) -> list[str]:
+    """Construct `llama-server` command for both macOS Metal and Linux CUDA."""
+    cmd = [
+        str(llama_server),
+        "--model", str(model_path),
+        "--alias", "spark-x2.6-1.7b",
+        "--host", "127.0.0.1",
+        "--port", str(port),
+        "--ctx-size", str(ctx_size),
+        "--n-predict", str(output_limit),
+        "--parallel", "1",
+        "--gpu-layers", str(gpu_layers),
+        "--flash-attn", "on",
+        "--jinja",
+        "--cache-ram", str(cache_ram_mib),
+        "--seed", str(seed),
+        "--temp", str(temp),
+        "--top-p", str(top_p),
+        "--top-k", str(top_k),
+        "--presence-penalty", str(presence_penalty),
+    ]
+    if kv_cache == "q8_0":
+        cmd.extend(["--cache-type-k", "q8_0", "--cache-type-v", "q8_0"])
+    return cmd
 
 
 def _port_is_free(port: int) -> bool:
@@ -2720,6 +2845,7 @@ def run_single_model_task(
     timeout: int,
     ctx_size: int = 32768,
     kv_cache: str = "f16",
+    cache_ram_mib: int = 1024,
     output_limit: int = 4096,
     out_dir: Path,
 ) -> dict[str, Any]:
@@ -2730,27 +2856,20 @@ def run_single_model_task(
     trace_path = out_dir / "traces" / model_name / f"{task.task_id}.json"
     trace_path.parent.mkdir(parents=True, exist_ok=True)
 
-    cmd = [
-        str(llama_server),
-        "--model", str(model_path),
-        "--alias", "spark-x2.6-1.7b",
-        "--host", "127.0.0.1",
-        "--port", str(port),
-        "--ctx-size", str(ctx_size),
-        "--n-predict", str(output_limit),
-        "--parallel", "1",
-        "--gpu-layers", "99",
-        "--flash-attn", "on",
-        "--jinja",
-        "--cache-ram", "1024",
-        "--seed", str(seed),
-        "--temp", str(temp),
-        "--top-p", str(top_p),
-        "--top-k", str(top_k),
-        "--presence-penalty", str(presence_penalty),
-    ]
-    if kv_cache == "q8_0":
-        cmd.extend(["--cache-type-k", "q8_0", "--cache-type-v", "q8_0"])
+    cmd = build_local20_llama_server_cmd(
+        llama_server,
+        model_path,
+        port=port,
+        ctx_size=ctx_size,
+        output_limit=output_limit,
+        cache_ram_mib=cache_ram_mib,
+        kv_cache=kv_cache,
+        seed=seed,
+        temp=temp,
+        top_p=top_p,
+        top_k=top_k,
+        presence_penalty=presence_penalty,
+    )
     gguf_bytes = model_path.stat().st_size
     peak_rss_mib = 0.0
     server_log_text = ""
@@ -2808,7 +2927,10 @@ def run_single_model_task(
                     try:
                         out, err = bridge_proc.communicate(timeout=timeout)
                     except subprocess.TimeoutExpired:
-                        bridge_proc.kill()
+                        try:
+                            os.killpg(bridge_proc.pid, signal.SIGKILL)
+                        except (OSError, AttributeError):
+                            bridge_proc.kill()
                         out, err = bridge_proc.communicate()
                         bridge_stderr = (err or out or "")[-8000:]
                         raise
@@ -3061,16 +3183,26 @@ def cmd_run(args: argparse.Namespace) -> None:
 
     out_dir = Path(args.out_dir).expanduser().resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
-    llama_server = Path(args.llama_server or shutil.which("llama-server") or "/opt/homebrew/bin/llama-server")
+    llama_server = (
+        Path(args.llama_server).expanduser().resolve()
+        if args.llama_server
+        else Path(shutil.which("llama-server") or "/opt/homebrew/bin/llama-server")
+    )
     if not llama_server.is_file():
         raise FileNotFoundError(f"llama-server not found: {llama_server}")
     bridge_path = Path(args.bridge).expanduser().resolve()
-    spark_entry = REPO_ROOT / "packages/core/src/engine/engine.js"
-    spark_python = Path(args.spark_python).expanduser().resolve()
-    if not (spark_python / "bin/python").is_file():
-        raise FileNotFoundError(f"SPARK_PYTHON venv invalid: {spark_python}")
+    if not bridge_path.is_file():
+        raise FileNotFoundError(f"bench_bridge.mjs not found: {bridge_path}")
+    repo_dir = Path(args.repo_dir).expanduser().resolve()
+    spark_entry = repo_dir / "packages/core/src/engine/engine.js"
+    if not spark_entry.is_file():
+        raise FileNotFoundError(f"SPARK_ENTRY missing under --repo-dir {repo_dir}: {spark_entry}")
+    repo_resources = repo_dir / "resources"
+    if not repo_resources.is_dir():
+        raise FileNotFoundError(f"resources/ dir missing under --repo-dir {repo_dir}: {repo_resources}")
+    spark_python = _resolve_spark_python(args.spark_python)
 
-    spark_resources, res_td = _resolve_spark_resources(REPO_ROOT / "resources")
+    spark_resources, res_td = _resolve_spark_resources(repo_resources)
     try:
         all_rows: list[dict[str, Any]] = []
         handles = {name: (out_dir / f"{name}.jsonl").open("w", encoding="utf-8") for name, _ in models}
@@ -3099,6 +3231,7 @@ def cmd_run(args: argparse.Namespace) -> None:
                         timeout=args.timeout,
                         ctx_size=args.ctx_size,
                         kv_cache=args.kv_cache,
+                        cache_ram_mib=args.cache_ram,
                         out_dir=out_dir,
                     )
                     all_rows.append(row)
@@ -3164,12 +3297,14 @@ def build_parser() -> argparse.ArgumentParser:
     pr.add_argument("--presence-penalty", type=float, default=0.5)
     pr.add_argument("--ctx-size", type=int, default=32768, help="llama-server context size (default 32768)")
     pr.add_argument("--kv-cache", choices=("f16", "q8_0"), default="f16", help="KV cache type (default f16; q8_0 was slower on M5 Metal)")
+    pr.add_argument("--cache-ram", type=int, default=1024, help="llama-server prompt cache RAM in MiB (default 1024; pass 2048 on Kaggle T4)")
     pr.add_argument("--wall-ms", type=int, default=180000)
     pr.add_argument("--max-steps", type=int, default=35)
     pr.add_argument("--timeout", type=int, default=210)
-    pr.add_argument("--llama-server", default="")
+    pr.add_argument("--llama-server", default="", help="Path to llama-server binary (e.g. /tmp/sb/llama.cpp/build-t4/bin/llama-server)")
+    pr.add_argument("--repo-dir", default=str(REPO_ROOT), help="Harness repo dir providing packages/core/src/engine/engine.js and resources/ (e.g. /tmp/sb/harness)")
     pr.add_argument("--bridge", default=str(SCRIPT_DIR / "bench_bridge.mjs"))
-    pr.add_argument("--spark-python", default=str(Path.home() / ".sparkaceharness/runtime/python"))
+    pr.add_argument("--spark-python", default=str(Path.home() / ".sparkaceharness/runtime/python"), help="Python venv dir (or its bin/python[3] binary)")
     pr.set_defaults(func=cmd_run)
 
     ps = sub.add_parser("summarize", help="Merge chunk directories into side-by-side report")

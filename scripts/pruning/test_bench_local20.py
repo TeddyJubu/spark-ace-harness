@@ -359,3 +359,136 @@ def test_presets_and_cli_list_and_no_hardcoded_username():
     for fname in ("bench_local20.py", "bench_bridge.mjs", "test_bench_local20.py"):
         src = (SCRIPT_DIR / fname).read_text(encoding="utf-8")
         assert not user_path_re.search(src), f"Hardcoded user home literal found in {fname}"
+
+
+def test_resolve_spark_resources_linux_and_darwin_no_repo_mutation(tmp_path: Path):
+    repo_res = tmp_path / "repo" / "resources"
+    (repo_res / "python").mkdir(parents=True)
+    (repo_res / "skills").mkdir(parents=True)
+    (repo_res / "python" / "requirements.lock").write_text("# lock\n", encoding="utf-8")
+    # Simulate a repo that already has darwin-arm64/uv but NOT linux-x64/uv.
+    darwin_uv = repo_res / "bin" / "darwin-arm64" / "uv"
+    darwin_uv.parent.mkdir(parents=True)
+    darwin_uv.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    os.chmod(darwin_uv, 0o755)
+
+    # Case 1: Linux x86_64 with NO uv on PATH -> must succeed via placeholder without mutating repo_res.
+    res_dir, td = b20._resolve_spark_resources(repo_res, plat="linux", machine="x86_64", uv_bin="")
+    try:
+        assert (res_dir / "python" / "requirements.lock").is_file()
+        assert (res_dir / "bin" / "darwin-arm64" / "uv").is_file()
+        assert (res_dir / "bin" / "linux-x64" / "uv").is_file()
+        assert os.access(res_dir / "bin" / "linux-x64" / "uv", os.X_OK)
+        assert not (repo_res / "bin" / "linux-x64").exists(), "Must not mutate repo resources/"
+    finally:
+        if td:
+            import shutil
+            shutil.rmtree(td, ignore_errors=True)
+            if td in b20._ACTIVE_TEMP_DIRS:
+                b20._ACTIVE_TEMP_DIRS.remove(td)
+
+    # Case 2: Fresh empty resources/bin on Linux x86_64 with a real uv symlink.
+    empty_res = tmp_path / "empty_repo" / "resources"
+    (empty_res / "skills").mkdir(parents=True)
+    fake_uv = tmp_path / "fake_uv"
+    fake_uv.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    os.chmod(fake_uv, 0o755)
+    res_dir2, td2 = b20._resolve_spark_resources(empty_res, plat="linux", machine="x86_64", uv_bin=str(fake_uv))
+    try:
+        assert (res_dir2 / "bin" / "darwin-arm64" / "uv").is_file()
+        assert (res_dir2 / "bin" / "linux-x64" / "uv").is_file()
+        assert not (empty_res / "bin").exists(), "Must not create bin/ inside repo resources/"
+    finally:
+        if td2:
+            import shutil
+            shutil.rmtree(td2, ignore_errors=True)
+            if td2 in b20._ACTIVE_TEMP_DIRS:
+                b20._ACTIVE_TEMP_DIRS.remove(td2)
+
+
+def test_resolve_spark_python_accepts_venv_dir_and_bin_python(tmp_path: Path):
+    venv = tmp_path / ".bench-venv"
+    py = venv / "bin" / "python"
+    py3 = venv / "bin" / "python3"
+    py.parent.mkdir(parents=True)
+    py.write_text("#!/bin/sh\n", encoding="utf-8")
+    py3.write_text("#!/bin/sh\n", encoding="utf-8")
+
+    assert b20._resolve_spark_python(venv) == venv.resolve()
+    assert b20._resolve_spark_python(py) == venv.resolve()
+    assert b20._resolve_spark_python(py3) == venv.resolve()
+    with pytest.raises(FileNotFoundError):
+        b20._resolve_spark_python(tmp_path / "missing-venv")
+
+
+def test_cli_linux_overrides_and_llama_server_cmd():
+    args = b20.build_parser().parse_args([
+        "run",
+        "--models", "base=/tmp/sb/base.gguf,attempt13b=/tmp/sb/a13b.gguf,attempt14=/tmp/sb/a14.gguf",
+        "--tasks", "all",
+        "--out-dir", "/tmp/sb/out",
+        "--llama-server", "/tmp/sb/llama.cpp/build-t4/bin/llama-server",
+        "--repo-dir", "/tmp/sb/harness",
+        "--spark-python", "/tmp/sb/harness/.bench-venv/bin/python3",
+        "--cache-ram", "2048",
+        "--wall-ms", "240000",
+        "--max-steps", "35",
+        "--timeout", "270",
+        "--seed", "42",
+        "--rotate-order",
+    ])
+    assert args.llama_server == "/tmp/sb/llama.cpp/build-t4/bin/llama-server"
+    assert args.repo_dir == "/tmp/sb/harness"
+    assert args.spark_python == "/tmp/sb/harness/.bench-venv/bin/python3"
+    assert args.cache_ram == 2048
+    assert args.rotate_order is True
+    assert args.seed == 42
+
+    cmd = b20.build_local20_llama_server_cmd(
+        Path("/tmp/sb/llama.cpp/build-t4/bin/llama-server"),
+        Path("/tmp/sb/a14.gguf"),
+        port=18220,
+        ctx_size=32768,
+        output_limit=4096,
+        cache_ram_mib=2048,
+        kv_cache="f16",
+        seed=42,
+    )
+    assert cmd[0] == "/tmp/sb/llama.cpp/build-t4/bin/llama-server"
+    for flag, val in (
+        ("--gpu-layers", "99"),
+        ("--ctx-size", "32768"),
+        ("--n-predict", "4096"),
+        ("--cache-ram", "2048"),
+        ("--flash-attn", "on"),
+        ("--seed", "42"),
+    ):
+        idx = cmd.index(flag)
+        assert cmd[idx + 1] == val
+    assert "--jinja" in cmd
+    assert "--cache-type-k" not in cmd
+
+    cmd_q8 = b20.build_local20_llama_server_cmd(
+        Path("/tmp/sb/llama-server"),
+        Path("/tmp/sb/a14.gguf"),
+        port=18220,
+        kv_cache="q8_0",
+    )
+    assert "--cache-type-k" in cmd_q8 and "--cache-type-v" in cmd_q8
+
+
+def test_proc_status_rss_parser_and_macos_prompt_audit():
+    status = "Name:\tllama-server\nState:\tS (sleeping)\nVmPeak:\t4194304 kB\nVmRSS:\t1536000 kB\n"
+    assert b20._parse_proc_status_rss_mib(status) == 1500.0
+    assert b20._parse_proc_status_rss_mib("Name:\tfoo\n") == 0.0
+
+    # Verify no task prompt tells the agent to run macOS-only commands (plutil, BSD stat -f, md5, /opt/homebrew).
+    mac_only_cmd_re = re.compile(r"\b(?:stat\s+-f|md5sum\s+-r|md5\s+|defaults\s+read|launchctl|brew\s+|/opt/homebrew)\b")
+    for task in b20.TASKS:
+        prompt = task.prompt_fn({})
+        assert not mac_only_cmd_re.search(prompt), f"macOS-only command in {task.task_id} prompt"
+    # mac-01 explicitly documents Python plistlib so Linux agents never invoke missing plutil.
+    mac01_prompt = b20.TASKS_BY_ID["mac-01"].prompt_fn({})
+    assert "plistlib" in mac01_prompt and "no `plutil` needed" in mac01_prompt
+    # fm-03 explicitly states NFC-normalized sorting for macOS APFS vs Linux ext4 parity.
+    assert "NFC-normalized" in b20.TASKS_BY_ID["fm-03"].prompt_fn({})

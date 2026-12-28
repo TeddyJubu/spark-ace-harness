@@ -30,6 +30,23 @@ const SAMPLING_KEYS = ['temperature', 'topP', 'topK', 'presencePenalty']
 const DEFAULT_SETTINGS = Object.freeze({ model: { source: 'local', id: 'spark-x2.6-1.7b' }, toolMode: 'auto', workspace: path.join(os.homedir(), 'SparkACEHarness'), disabledSkills: [] })
 // Durable transcript writes while streaming; every run boundary is written at once.
 const SAVE_EVERY_MS = 1000
+// A run-level ceiling for endless tool loops that keep making progress (and therefore never trip the
+// idle/response watchdogs). Defaults sit above the 60-run OfficeBench baseline maxima (35 tool calls,
+// 600 s per turn, ~437K cumulative tokens) and the local smoke's longest legitimate run (23.4 min,
+// 26 steps, 221K tokens), while stopping a 10-hour loop: 30 min wall, 60 model steps, 1.5M cumulative
+// input+output tokens. A capped run ends as a failed run, never as success.
+export const RUN_LIMITS = Object.freeze({ wallMs: 30 * 60 * 1000, steps: 60, tokens: 1_500_000 })
+export function runLimitExceeded({ steps = 0, tokens = 0 }, limits = RUN_LIMITS) {
+  if (steps >= limits.steps) return { kind: 'steps', message: `运行步数达到上限（${limits.steps} 步），本轮已停止` }
+  if (tokens >= limits.tokens) return { kind: 'tokens', message: `运行 token 用量达到上限（${limits.tokens} tokens），本轮已停止` }
+  return null
+}
+export function runLimitError(verdict) {
+  const error = new Error(verdict.message)
+  error.code = 'HARNESS_RUN_LIMIT'
+  error.limit = verdict.kind
+  return error
+}
 
 export function validateSettings(value) {
   const { model, toolMode, workspace, disabledSkills, language } = value
@@ -199,16 +216,36 @@ export class SparkACEHarness {
    * Runs one user turn. Yields run events (engine/transcript.js) as they happen; the transcript is
    * saved along the way. Interactions (`interaction.requested`) wait for `respond()`.
    */
-  async *send({ conversationId, text, files = [] }) {
+  async *send({ conversationId, text, files = [], limits = {} }) {
     if (this.runs.has(conversationId)) throw new Error('这个对话正在执行，请等待完成或先停止')
     const conversation = await this.snapshot(conversationId)
     if (this.runs.has(conversationId)) throw new Error('这个对话正在执行，请等待完成或先停止')
     const controller = new AbortController(), queue = new AsyncQueue(), runId = randomUUID()
     const run = { controller, queue, steer: null, requests: new Map(), emit: null, conversation }
     this.runs.set(conversationId, run)
-    let saved = 0, error = null
+    const runLimits = { ...RUN_LIMITS, ...limits }
+    const usage = { steps: 0, tokens: 0 }
+    let saved = 0, error = null, limitError = null, wallTimer = null
+    const tripLimit = failure => {
+      if (limitError) return
+      limitError = failure
+      controller.abort(failure)
+    }
+    const checkLimits = () => {
+      const verdict = runLimitExceeded(usage, runLimits)
+      if (verdict) tripLimit(runLimitError(verdict))
+    }
+    const startWallTimer = () => {
+      if (wallTimer || controller.signal.aborted || !Number.isFinite(runLimits.wallMs)) return
+      wallTimer = setTimeout(() => tripLimit(runLimitError({ kind: 'time', message: `运行时长达到上限（${Math.round(runLimits.wallMs / 1000)} 秒），本轮已停止` })), runLimits.wallMs)
+      wallTimer.unref?.()
+    }
     const emit = event => {
       if (event.type === 'interaction.requested') run.requests.set(event.interaction.id, event.interaction)
+      if (event.type === 'message.usage') {
+        usage.tokens += (event.usage.inputTokens || 0) + (event.usage.outputTokens || 0)
+        checkLimits()
+      }
       applyEvent(conversation, event)
       conversation.sequence = (conversation.sequence ?? 0) + 1
       queue.push({ ...event, sequence: conversation.sequence })
@@ -245,6 +282,10 @@ export class SparkACEHarness {
         await this.python.prepare({ onProgress: detail => emit({ type: 'run.phase', phase: 'python', detail }) })
       }
       signal.throwIfAborted()
+      // Wall-budget boundary: start the execution timer only after one-time shared Python setup
+      // finishes. Shared preparation has its own lifecycle and is not aborted by a single run's
+      // signal, so the per-run wall cap covers agent execution only (gateway, skill bridge, kernel).
+      startWallTimer()
       emit({ type: 'run.phase', phase: 'model', detail: '连接模型' })
       emit({ type: 'run.model', model: { id: endpoint.modelId, name: endpoint.modelName, contextWindow: endpoint.contextWindow } })
       const gateway = await createEdgeModelGateway({ profile: { baseUrl: endpoint.baseUrl }, key: endpoint.providerKey, sampling: endpoint.sampling, signal,
@@ -270,6 +311,12 @@ export class SparkACEHarness {
           resources,
           waitForInteraction: id => this.#wait(run, id),
           onPhase: phase => emit({ type: 'run.phase', phase }),
+          onModelTurn: ({ stopReason } = {}) => {
+            usage.steps += 1
+            // A final `stop` answer completes the run on this turn, so reaching the cap with it is
+            // success. Any other stop reason (toolUse/length) expects another model turn and trips.
+            if (stopReason !== 'stop') checkLimits()
+          },
           attachSteering: steer => { run.steer = steer },
         })
         for await (const event of events) emit(event)
@@ -278,7 +325,10 @@ export class SparkACEHarness {
         await gateway.close()
       }
     })().catch(failure => { error = failure }).finally(async () => {
-      emit({ type: 'run.finished', runId, ...(error ? controller.signal.aborted ? { error: '已停止', stopped: true } : { error: error.message } : {}) })
+      clearTimeout(wallTimer)
+      const stopped = !limitError && controller.signal.aborted
+      const failure = limitError || error
+      emit({ type: 'run.finished', runId, ...(failure ? { error: stopped ? '已停止' : failure.message, ...(stopped ? { stopped: true } : {}), ...(limitError ? { code: limitError.code, limit: limitError.limit } : {}) } : {}) })
       for (const id of run.requests.keys()) this.interactions.get(id)?.reject(new Error('执行已结束'))
       this.runs.delete(conversationId)
       await this.conversations.save(conversation)

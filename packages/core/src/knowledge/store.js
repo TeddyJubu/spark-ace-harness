@@ -4,6 +4,9 @@ import { randomUUID } from 'node:crypto'
 import { DatabaseSync } from 'node:sqlite'
 import { buildFtsQuery, tokenizeForIndex } from './tokenize.js'
 
+const DECISION_PATTERN = /决定|决议|确认|同意|批准|通过|定版|拍板|最终方案|结论|approved|decided|agreed|finalized/i
+const QUESTION_PATTERN = /^(?:请问|是否|能否|能不能|要不要|有没有)|[？?]$/
+
 const SCHEMA_SQL = `
 PRAGMA journal_mode = WAL;
 PRAGMA synchronous = NORMAL;
@@ -12,9 +15,10 @@ PRAGMA temp_store = MEMORY;
 
 CREATE TABLE IF NOT EXISTS sources (
   id TEXT PRIMARY KEY,
-  kind TEXT NOT NULL CHECK (kind IN ('default', 'folder', 'web')),
+  kind TEXT NOT NULL CHECK (kind IN ('default', 'folder', 'web', 'mail', 'browser', 'connector')),
   name TEXT NOT NULL,
   uri TEXT NOT NULL UNIQUE,
+  config_json TEXT NOT NULL DEFAULT '{}',
   enabled INTEGER NOT NULL DEFAULT 1,
   status TEXT NOT NULL DEFAULT 'idle',
   last_error TEXT,
@@ -38,6 +42,38 @@ CREATE TABLE IF NOT EXISTS documents (
   indexed_at INTEGER NOT NULL,
   UNIQUE(source_id, rel_path)
 );
+
+CREATE TABLE IF NOT EXISTS mail_messages (
+  doc_id TEXT PRIMARY KEY REFERENCES documents(id) ON DELETE CASCADE,
+  source_id TEXT NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
+  message_id TEXT NOT NULL DEFAULT '',
+  in_reply_to TEXT NOT NULL DEFAULT '',
+  references_ids TEXT NOT NULL DEFAULT '',
+  thread_key TEXT NOT NULL DEFAULT '',
+  subject TEXT NOT NULL DEFAULT '',
+  sender TEXT NOT NULL DEFAULT '',
+  recipients TEXT NOT NULL DEFAULT '',
+  sent_at INTEGER NOT NULL DEFAULT 0,
+  folder TEXT NOT NULL DEFAULT '',
+  attachments_json TEXT NOT NULL DEFAULT '[]'
+);
+
+CREATE INDEX IF NOT EXISTS idx_mail_source ON mail_messages(source_id);
+CREATE INDEX IF NOT EXISTS idx_mail_thread ON mail_messages(thread_key, sent_at);
+
+CREATE TABLE IF NOT EXISTS doc_metrics (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  doc_id TEXT NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
+  source_id TEXT NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
+  biz_date TEXT NOT NULL,
+  metric_key TEXT NOT NULL,
+  metric_val REAL NOT NULL,
+  unit TEXT NOT NULL DEFAULT '',
+  version_ts INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE INDEX IF NOT EXISTS idx_metrics_source_date ON doc_metrics(source_id, biz_date);
+CREATE INDEX IF NOT EXISTS idx_metrics_doc ON doc_metrics(doc_id);
 
 CREATE TABLE IF NOT EXISTS chunks (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -117,6 +153,40 @@ export class KnowledgeStore {
     this.dbPath = dbPath
     this.db = new DatabaseSync(dbPath)
     this.db.exec(SCHEMA_SQL)
+    this.#migrateSchema()
+  }
+
+  #migrateSchema() {
+    const tableSql = this.db.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'sources'").get()?.sql || ''
+    if (tableSql && !tableSql.includes("'mail'")) {
+      this.db.exec('PRAGMA foreign_keys = OFF')
+      try {
+        this.transaction(() => {
+          this.db.exec(`
+            CREATE TABLE sources_v2 (
+              id TEXT PRIMARY KEY,
+              kind TEXT NOT NULL CHECK (kind IN ('default', 'folder', 'web', 'mail', 'browser', 'connector')),
+              name TEXT NOT NULL,
+              uri TEXT NOT NULL UNIQUE,
+              config_json TEXT NOT NULL DEFAULT '{}',
+              enabled INTEGER NOT NULL DEFAULT 1,
+              status TEXT NOT NULL DEFAULT 'idle',
+              last_error TEXT,
+              doc_count INTEGER NOT NULL DEFAULT 0,
+              chunk_count INTEGER NOT NULL DEFAULT 0,
+              updated_at INTEGER NOT NULL DEFAULT 0,
+              created_at INTEGER NOT NULL
+            );
+            INSERT INTO sources_v2 (id, kind, name, uri, config_json, enabled, status, last_error, doc_count, chunk_count, updated_at, created_at)
+            SELECT id, kind, name, uri, '{}', enabled, status, last_error, doc_count, chunk_count, updated_at, created_at FROM sources;
+            DROP TABLE sources;
+            ALTER TABLE sources_v2 RENAME TO sources;
+          `)
+        })
+      } finally {
+        this.db.exec('PRAGMA foreign_keys = ON')
+      }
+    }
   }
 
   close() {
@@ -148,20 +218,23 @@ export class KnowledgeStore {
   listSources() {
     return this.db.prepare(`
       SELECT s.*,
-             (SELECT COUNT(*) FROM notes n JOIN documents d ON d.id = n.doc_id WHERE d.source_id = s.id) AS note_count
+             (SELECT COUNT(*) FROM notes n JOIN documents d ON d.id = n.doc_id WHERE d.source_id = s.id) AS note_count,
+             (SELECT COUNT(*) FROM mail_messages m WHERE m.source_id = s.id) AS mail_count
       FROM sources s
-      ORDER BY CASE s.kind WHEN 'default' THEN 0 WHEN 'folder' THEN 1 ELSE 2 END, s.created_at ASC
+      ORDER BY CASE s.kind WHEN 'default' THEN 0 WHEN 'folder' THEN 1 WHEN 'mail' THEN 2 WHEN 'connector' THEN 3 WHEN 'browser' THEN 4 ELSE 5 END, s.created_at ASC
     `).all().map(row => ({
       id: row.id,
       kind: row.kind,
       name: row.name,
       uri: row.uri,
+      config: JSON.parse(row.config_json || '{}'),
       enabled: Boolean(row.enabled),
       status: row.status,
       lastError: row.last_error || null,
       docCount: row.doc_count,
       chunkCount: row.chunk_count,
       noteCount: row.note_count,
+      mailCount: row.mail_count,
       updatedAt: row.updated_at,
       createdAt: row.created_at,
     }))
@@ -175,6 +248,7 @@ export class KnowledgeStore {
       kind: row.kind,
       name: row.name,
       uri: row.uri,
+      config: JSON.parse(row.config_json || '{}'),
       enabled: Boolean(row.enabled),
       status: row.status,
       lastError: row.last_error || null,
@@ -190,15 +264,21 @@ export class KnowledgeStore {
     return row ? this.getSource(row.id) : null
   }
 
-  createSource({ kind, name, uri }) {
+  createSource({ kind, name, uri, config = {}, status = 'idle' }) {
     const existing = this.findSourceByUri(uri)
-    if (existing) return existing
+    if (existing) {
+      if (Object.keys(config).length) {
+        this.db.prepare('UPDATE sources SET config_json = ?, name = ? WHERE id = ?')
+          .run(JSON.stringify({ ...existing.config, ...config }), name || existing.name, existing.id)
+      }
+      return this.getSource(existing.id)
+    }
     const id = randomUUID().replace(/-/g, '').slice(0, 24)
     const now = Date.now()
     this.db.prepare(`
-      INSERT INTO sources (id, kind, name, uri, enabled, status, created_at, updated_at)
-      VALUES (?, ?, ?, ?, 1, 'idle', ?, 0)
-    `).run(id, kind, name, uri, now)
+      INSERT INTO sources (id, kind, name, uri, config_json, enabled, status, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, 1, ?, ?, 0)
+    `).run(id, kind, name, uri, JSON.stringify(config), status, now)
     return this.getSource(id)
   }
 
@@ -244,7 +324,7 @@ export class KnowledgeStore {
     return new Map(rows.map(r => [r.rel_path, r]))
   }
 
-  upsertDocument(sourceId, { relPath, title, ext, sizeBytes, mtimeMs, sha256, chunks }) {
+  upsertDocument(sourceId, { relPath, title, ext, sizeBytes, mtimeMs, sha256, chunks, mailMeta = null, metrics = [] }) {
     return this.transaction(() => {
       const existing = this.db.prepare('SELECT id, sha256 FROM documents WHERE source_id = ? AND rel_path = ?').get(sourceId, relPath)
       const docId = existing ? existing.id : randomUUID().replace(/-/g, '').slice(0, 24)
@@ -253,6 +333,7 @@ export class KnowledgeStore {
 
       if (existing) {
         this.db.prepare('DELETE FROM chunks WHERE doc_id = ?').run(docId)
+        this.db.prepare('DELETE FROM doc_metrics WHERE doc_id = ?').run(docId)
         this.db.prepare(`
           UPDATE documents
           SET title = ?, ext = ?, size_bytes = ?, mtime_ms = ?, sha256 = ?, char_count = ?, chunk_count = ?, indexed_at = ?
@@ -276,6 +357,34 @@ export class KnowledgeStore {
       chunks.forEach((chunk, idx) => {
         insertChunk.run(docId, sourceId, idx, chunk.location, chunk.text, titleTokens, tokenizeForIndex(chunk.text))
       })
+
+      if (mailMeta) {
+        this.db.prepare(`
+          INSERT OR REPLACE INTO mail_messages (
+            doc_id, source_id, message_id, in_reply_to, references_ids, thread_key,
+            subject, sender, recipients, sent_at, folder, attachments_json
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `).run(
+          docId, sourceId,
+          mailMeta.messageId || '', mailMeta.inReplyTo || '', mailMeta.references || '',
+          mailMeta.threadKey || '', mailMeta.subject || title, mailMeta.sender || '',
+          mailMeta.recipients || '', mailMeta.sentAt || 0, mailMeta.folder || '',
+          JSON.stringify(mailMeta.attachments || []),
+        )
+      } else if (existing) {
+        this.db.prepare('DELETE FROM mail_messages WHERE doc_id = ?').run(docId)
+      }
+
+      if (Array.isArray(metrics) && metrics.length) {
+        const versionTs = mailMeta?.sentAt || mtimeMs || now
+        const insertMetric = this.db.prepare(`
+          INSERT INTO doc_metrics (doc_id, source_id, biz_date, metric_key, metric_val, unit, version_ts)
+          VALUES (?, ?, ?, ?, ?, ?, ?)
+        `)
+        for (const m of metrics) {
+          insertMetric.run(docId, sourceId, m.bizDate, m.metricKey, m.metricVal, m.unit || '', versionTs)
+        }
+      }
       return docId
     })
   }
@@ -352,6 +461,7 @@ export class KnowledgeStore {
     const chunks = this.db.prepare(`
       SELECT id, chunk_index, location, text FROM chunks WHERE doc_id = ? ORDER BY chunk_index ASC
     `).all(docId)
+    const mail = this.db.prepare('SELECT * FROM mail_messages WHERE doc_id = ?').get(docId)
     return {
       id: row.id,
       sourceId: row.source_id,
@@ -366,6 +476,17 @@ export class KnowledgeStore {
       charCount: row.char_count,
       chunkCount: row.chunk_count,
       indexedAt: row.indexed_at,
+      mail: mail ? {
+        messageId: mail.message_id,
+        inReplyTo: mail.in_reply_to,
+        threadKey: mail.thread_key,
+        subject: mail.subject,
+        sender: mail.sender,
+        recipients: mail.recipients,
+        sentAt: mail.sent_at,
+        folder: mail.folder,
+        attachments: JSON.parse(mail.attachments_json || '[]'),
+      } : null,
       chunks: chunks.map(c => ({ id: c.id, index: c.chunk_index, location: c.location, text: c.text })),
       note: row.note_summary ? {
         summary: row.note_summary,
@@ -376,6 +497,123 @@ export class KnowledgeStore {
         updatedAt: row.note_updated_at,
       } : null,
     }
+  }
+
+  listMailThreads({ query = '', sourceId = '', limit = 30 } = {}) {
+    const q = String(query || '').trim().toLowerCase()
+    const rows = this.db.prepare(`
+      SELECT m.*, d.title, d.rel_path, s.name AS source_name,
+             (SELECT text FROM chunks c WHERE c.doc_id = m.doc_id AND c.location = '邮件正文' ORDER BY c.chunk_index ASC LIMIT 1) AS snippet
+      FROM mail_messages m
+      JOIN documents d ON d.id = m.doc_id
+      JOIN sources s ON s.id = m.source_id
+      WHERE s.enabled = 1 AND (? = '' OR m.source_id = ?)
+      ORDER BY m.sent_at ASC, d.indexed_at ASC
+    `).all(sourceId, sourceId)
+
+    const grouped = new Map()
+    for (const row of rows) {
+      const key = row.thread_key || row.doc_id
+      let group = grouped.get(key)
+      if (!group) {
+        group = { threadKey: key, subject: row.subject || row.title, sourceId: row.source_id, sourceName: row.source_name, messages: [], participants: new Set(), latestAt: 0 }
+        grouped.set(key, group)
+      }
+      if (row.sender) group.participants.add(row.sender)
+      group.latestAt = Math.max(group.latestAt, row.sent_at || 0)
+      group.messages.push({
+        docId: row.doc_id,
+        subject: row.subject || row.title,
+        sender: row.sender,
+        recipients: row.recipients,
+        sentAt: row.sent_at,
+        folder: row.folder,
+        snippet: String(row.snippet || '').slice(0, 180),
+      })
+    }
+
+    let threads = [...grouped.values()].map(g => ({
+      threadKey: g.threadKey,
+      subject: g.subject,
+      sourceId: g.sourceId,
+      sourceName: g.sourceName,
+      messageCount: g.messages.length,
+      participants: [...g.participants].slice(0, 8),
+      latestAt: g.latestAt,
+      messages: g.messages,
+    }))
+    if (q) {
+      threads = threads.filter(t =>
+        t.subject.toLowerCase().includes(q)
+        || t.participants.some(p => p.toLowerCase().includes(q))
+        || t.messages.some(m => m.snippet.toLowerCase().includes(q)),
+      )
+    }
+    threads.sort((a, b) => b.latestAt - a.latestAt || b.messageCount - a.messageCount)
+    return threads.slice(0, limit)
+  }
+
+  findMailDecisions({ query = '', sourceId = '', limit = 20 } = {}) {
+    const q = String(query || '').trim().toLowerCase()
+    const rows = this.db.prepare(`
+      SELECT m.doc_id, m.source_id, m.subject, m.sender, m.sent_at, m.thread_key, s.name AS source_name,
+             c.location, c.text
+      FROM mail_messages m
+      JOIN chunks c ON c.doc_id = m.doc_id
+      JOIN sources s ON s.id = m.source_id
+      WHERE s.enabled = 1 AND (? = '' OR m.source_id = ?) AND c.location != '邮件头'
+      ORDER BY m.sent_at DESC, c.chunk_index ASC
+    `).all(sourceId, sourceId)
+
+    const hits = []
+    const seen = new Set()
+    for (const row of rows) {
+      const cleaned = String(row.text || '')
+        .replace(/(^|\n)\s*>.*(?=\n|$)/g, '')
+        .replace(/(^|\n)\s*(?:[-—]{2,}\s*)?(?:原始邮件|原邮件|original message|from)\s*:?[\s\S]*$/i, '$1')
+      for (const sentence of cleaned.split(/(?<=[。！？；!?])|\r?\n/).map(s => s.trim()).filter(s => s.length >= 6)) {
+        if (!DECISION_PATTERN.test(sentence) || QUESTION_PATTERN.test(sentence)) continue
+        if (q && !sentence.toLowerCase().includes(q) && !row.subject.toLowerCase().includes(q)) continue
+        const dedup = `${row.doc_id}|${sentence.slice(0, 60)}`
+        if (seen.has(dedup)) continue
+        seen.add(dedup)
+        hits.push({
+          docId: row.doc_id,
+          sourceId: row.source_id,
+          sourceName: row.source_name,
+          threadKey: row.thread_key,
+          subject: row.subject,
+          sender: row.sender,
+          sentAt: row.sent_at,
+          location: row.location,
+          decision: sentence.slice(0, 280),
+        })
+        if (hits.length >= limit) return hits
+      }
+    }
+    return hits
+  }
+
+  queryMetrics({ sourceId = '' } = {}) {
+    return this.db.prepare(`
+      SELECT dm.doc_id, dm.source_id, dm.biz_date, dm.metric_key, dm.metric_val, dm.unit, dm.version_ts,
+             d.title, s.name AS source_name
+      FROM doc_metrics dm
+      JOIN documents d ON d.id = dm.doc_id
+      JOIN sources s ON s.id = dm.source_id
+      WHERE s.enabled = 1 AND (? = '' OR dm.source_id = ?)
+      ORDER BY dm.biz_date ASC, dm.version_ts ASC
+    `).all(sourceId, sourceId).map(r => ({
+      docId: r.doc_id,
+      sourceId: r.source_id,
+      sourceName: r.source_name,
+      title: r.title,
+      bizDate: r.biz_date,
+      metricKey: r.metric_key,
+      metricVal: r.metric_val,
+      unit: r.unit,
+      versionTs: r.version_ts,
+    }))
   }
 
   saveNote(docId, { docSha256, modelId, summary, tags, facts }) {

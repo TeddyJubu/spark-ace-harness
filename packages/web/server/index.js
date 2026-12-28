@@ -58,8 +58,18 @@ function engineApi({ engine, hub, uploadsDir, privacy }) {
     conversation: id => engine.knowledge.chatView(id),
     // Local Knowledge Library APIs (isolated from normal Harness runs)
     kbOverview: () => engine.knowledge.overview(),
+    kbPrepareFolder: (folderPath, name) => engine.knowledge.prepareFolder(folderPath, name),
     kbAddFolder: (folderPath, name) => engine.knowledge.addFolder(folderPath, name),
+    kbPrepareMailFolder: (folderPath, name) => engine.knowledge.prepareMailFolder(folderPath, name),
+    kbAddMailFolder: (folderPath, name) => engine.knowledge.addMailFolder(folderPath, name),
+    kbPrepareWeb: (url, opts) => engine.knowledge.prepareWeb(url, opts),
     kbAddWeb: (url, name) => engine.knowledge.addWebSource(url, name),
+    kbBrowserLogin: url => engine.knowledge.browserLogin(url),
+    kbAddBrowserWeb: (url, name) => engine.knowledge.addBrowserSource(url, name),
+    kbDiscoverConnectors: () => engine.knowledge.discoverConnectors(),
+    kbConnectorChildren: (connectorId, scope) => engine.knowledge.listConnectorChildren(connectorId, scope),
+    kbAddConnectorSource: params => engine.knowledge.addConnectorSource(params),
+    kbBuildKnowledge: sourceIds => engine.knowledge.buildKnowledge(sourceIds),
     kbImportSamples: () => engine.knowledge.importSamples(),
     kbSyncSource: id => engine.knowledge.syncSource(id),
     kbSetSourceEnabled: (id, enabled) => engine.knowledge.setSourceEnabled(id, enabled),
@@ -67,10 +77,17 @@ function engineApi({ engine, hub, uploadsDir, privacy }) {
     kbDocuments: params => engine.knowledge.listDocuments(params),
     kbDocumentDetail: docId => engine.knowledge.getDocumentDetail(docId),
     kbDistillNote: docId => engine.knowledge.distillDocumentNote(docId),
+    kbStartDistill: params => engine.knowledge.startDistill(params),
+    kbStopDistill: () => engine.knowledge.stopDistill(),
+    kbDistillStatus: () => engine.knowledge.getDistillStatus(),
     kbDeleteNote: docId => engine.knowledge.deleteDocumentNote(docId),
     kbTopics: () => engine.knowledge.listTopics(),
     kbSaveTopic: params => engine.knowledge.createOrRefreshTopic(params),
     kbDeleteTopic: id => engine.knowledge.deleteTopic(id),
+    kbMailThreads: params => engine.knowledge.mailThreads(params),
+    kbMailDecisions: params => engine.knowledge.mailDecisions(params),
+    kbMailEvidence: docId => engine.knowledge.mailEvidence(docId),
+    kbStatistics: params => engine.knowledge.statistics(params),
     kbSearch: params => engine.knowledge.search(params),
     kbAsk: params => engine.knowledge.ask(params),
     kbConfirmAsk: params => engine.knowledge.confirmCustomAsk({
@@ -231,6 +248,9 @@ function createApp({ engine, hub, token, uploadsDir, frontend, privacy }) {
     if (engine.knowledge.buildState.running) {
       await stream.writeSSE({ event: 'kb-build', data: JSON.stringify(engine.knowledge.buildState) })
     }
+    if (engine.knowledge.distillState.running) {
+      await stream.writeSSE({ event: 'kb-distill', data: JSON.stringify(engine.knowledge.distillState) })
+    }
     while (!stream.aborted) { await stream.sleep(HEARTBEAT_MS); if (!stream.aborted) await stream.write(': heartbeat\n\n') }
   }))
 
@@ -262,6 +282,7 @@ export async function startWeb({ dataDir, resourcesDir, port, openBrowser, dev }
   } })
   engine.warmUp()
   engine.knowledge.onBuildChange(state => { void hub.emit('kb-build', state) })
+  engine.knowledge.onDistillChange(state => { void hub.emit('kb-distill', state) })
   const token = randomBytes(32).toString('base64url')
   const frontend = dev ? { middlewares: null } : null
   const privacy = await openPrivacyService({

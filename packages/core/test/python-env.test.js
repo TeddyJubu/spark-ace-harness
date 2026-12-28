@@ -82,3 +82,33 @@ test('parent abort cancels preparation even when its optional timeout is disable
   abort.abort()
   await assert.rejects(preparing, { name: 'AbortError' })
 })
+
+test('ignores a PyPI simple index mistakenly configured as UV_PYTHON_INSTALL_MIRROR', async t => {
+  const { root, options } = await fixture(t)
+  const mirrorTrace = path.join(root, 'mirror.txt')
+  const preload = path.join(root, 'fake-uv-mirror.cjs')
+  await fs.writeFile(preload, [
+    "const fs = require('node:fs')",
+    "const path = require('node:path')",
+    "const args = [path.basename(process.argv[1]), ...process.argv.slice(2)]",
+    "fs.appendFileSync(process.env.UV_MIRROR_TRACE, String(process.env.UV_PYTHON_INSTALL_MIRROR || '') + '\\n')",
+    "if (args[0] === 'venv') {",
+    "  const exe = process.platform === 'win32' ? 'Scripts/python.exe' : 'bin/python'",
+    "  const file = path.join(args[1], exe)",
+    "  fs.mkdirSync(path.dirname(file), { recursive: true })",
+    "  fs.writeFileSync(file, '')",
+    "}",
+    "process.exit(0)",
+  ].join('\n'))
+  const setup = new PythonEnvironment({
+    ...options,
+    uvEnv: {
+      NODE_OPTIONS: '--require=' + JSON.stringify(preload),
+      UV_MIRROR_TRACE: mirrorTrace,
+      UV_PYTHON_INSTALL_MIRROR: 'https://mirrors.aliyun.com/pypi/simple/',
+    },
+  })
+  await setup.prepare()
+  const lines = (await fs.readFile(mirrorTrace, 'utf8')).trim().split('\n')
+  assert.ok(lines.every(line => line === ''), 'PyPI /simple/ URL must be stripped from UV_PYTHON_INSTALL_MIRROR')
+})

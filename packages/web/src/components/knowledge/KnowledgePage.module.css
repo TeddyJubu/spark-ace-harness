@@ -1169,3 +1169,85 @@
   justify-content: space-between;
   gap: 10px;
 }
+
+.pendingBar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 12px;
+  border-radius: 10px;
+  background: var(--dsw-alias-state-business-tertiary);
+  color: var(--dsw-alias-label-primary);
+  font-size: 12.5px;
+}
+
+.subBar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 18px;
+  border-bottom: 1px solid var(--dsw-alias-border-subtle);
+  flex-wrap: wrap;
+}
+
+.subPills {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.subPill {
+  height: 28px;
+  padding: 0 11px;
+  border-radius: 8px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--dsw-alias-label-secondary);
+  font-size: 12.5px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.subPill:hover {
+  background: var(--dsw-alias-bg-module-platform);
+  color: var(--dsw-alias-label-primary);
+}
+
+.subPillActive {
+  background: var(--dsw-alias-state-business-tertiary);
+  color: var(--dsw-alias-state-business-primary);
+  font-weight: 600;
+}
+
+.subFilter {
+  max-width: 240px;
+  height: 28px;
+  font-size: 12.5px;
+}
+
+.statsTableWrap {
+  overflow-x: auto;
+  margin-top: 10px;
+}
+
+.statsTable {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12.5px;
+}
+
+.statsTable th,
+.statsTable td {
+  text-align: left;
+  padding: 7px 10px;
+  border-bottom: 1px solid var(--dsw-alias-border-subtle);
+  white-space: nowrap;
+}
+
+.statsTable th {
+  color: var(--dsw-alias-label-secondary);
+  font-weight: 600;
+  border-bottom-color: var(--dsw-alias-border-regular);
+}

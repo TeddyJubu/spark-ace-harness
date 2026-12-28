@@ -1,13 +1,18 @@
-import { createHash, randomUUID } from 'node:crypto'
+import { randomUUID } from 'node:crypto'
 import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { readJson, writeJson } from '../engine/store.js'
 import { deliverableProblem } from '../policy/delivery-check.js'
+import { BrowserLibrary, safeBrowserUrl } from './browser.js'
+import { listConnectors, runConnector } from './connectors.js'
 import {
   ALL_SUPPORTED_EXTS,
   BINARY_EXTS,
   HTML_EXTS,
+  MAIL_EXTS,
+  MBOX_EXTS,
+  MHTML_EXTS,
   canonicalRoot,
   chunkSections,
   extractHtmlMarkdown,
@@ -16,8 +21,17 @@ import {
   scanLocalFolder,
   sha256File,
 } from './ingest.js'
+import { computeThreadKey, extractEmlDocument, extractMhtmlDocument } from './mail.js'
+import {
+  computeMetricStatistics,
+  extractDocumentMetrics,
+  formatStatisticsSummary,
+  isPeriodicStatisticsQuery,
+} from './metrics.js'
 import { KnowledgeStore } from './store.js'
 import { KnowledgeSynthesizer } from './synthesizer.js'
+
+const MAIL_SOURCE_EXTS = new Set([...MAIL_EXTS, ...MBOX_EXTS])
 
 const SAMPLE_DOCS = [
   {
@@ -59,6 +73,23 @@ function safeFileName(name) {
   return base || `note-${Date.now()}.md`
 }
 
+function chunksText(chunks) {
+  return (chunks || []).map(c => c.text).join('\n')
+}
+
+function buildStatisticsTable(stats) {
+  if (!stats?.rows?.length || !stats?.metrics?.length) return null
+  const columns = ['日期', ...stats.metrics, '版本数', '冲突指标']
+  const rows = stats.rows.map(r => {
+    const out = { '日期': r.day, '版本数': r.versions, '冲突指标': r.conflicts.join('、') || '' }
+    for (const m of stats.metrics) {
+      out[m] = typeof r.values[m] === 'number' ? r.values[m] : ''
+    }
+    return out
+  })
+  return { columns, rows }
+}
+
 export class KnowledgeService {
   constructor(engine) {
     this.engine = engine
@@ -66,9 +97,14 @@ export class KnowledgeService {
     this.defaultDocsDir = path.join(os.homedir(), 'SparkACEHarness', 'knowledge-docs')
     this.store = null
     this.synthesizer = new KnowledgeSynthesizer(engine)
+    this.browser = new BrowserLibrary(engine.dataDir)
     this.buildState = { running: false, sourceId: null, sourceName: '', processed: 0, total: 0, errors: [] }
     this.buildListeners = new Set()
     this.buildTail = Promise.resolve()
+    this.distillState = { running: false, processed: 0, total: 0, currentTitle: '', stopped: false, errors: [] }
+    this.distillListeners = new Set()
+    this.distillStopRequested = false
+    this.distillPromise = null
     this.refreshTimer = null
     this.activeChatIds = new Set()
     this.exports = new Map()
@@ -93,7 +129,10 @@ export class KnowledgeService {
       clearInterval(this.refreshTimer)
       this.refreshTimer = null
     }
+    this.distillStopRequested = true
+    await this.distillPromise?.catch(() => {})
     await this.buildTail.catch(() => {})
+    await this.browser.close()
     await this.synthesizer.close()
     this.store?.close()
     this.store = null
@@ -104,10 +143,22 @@ export class KnowledgeService {
     return () => this.buildListeners.delete(listener)
   }
 
+  onDistillChange(listener) {
+    this.distillListeners.add(listener)
+    return () => this.distillListeners.delete(listener)
+  }
+
   #emitBuild(patch) {
     this.buildState = { ...this.buildState, ...patch }
     for (const fn of this.buildListeners) {
       try { fn(this.buildState) } catch {}
+    }
+  }
+
+  #emitDistill(patch) {
+    this.distillState = { ...this.distillState, ...patch }
+    for (const fn of this.distillListeners) {
+      try { fn(this.distillState) } catch {}
     }
   }
 
@@ -130,6 +181,7 @@ export class KnowledgeService {
     const totalDocs = sources.reduce((sum, s) => sum + s.docCount, 0)
     const totalChunks = sources.reduce((sum, s) => sum + s.chunkCount, 0)
     const totalNotes = sources.reduce((sum, s) => sum + s.noteCount, 0)
+    const totalMails = sources.reduce((sum, s) => sum + (s.mailCount || 0), 0)
     const topics = this.store.listTopics()
     const refreshPlan = this.getRefreshPlan()
     return {
@@ -138,12 +190,15 @@ export class KnowledgeService {
       stats: {
         sourceCount: sources.length,
         enabledSourceCount: sources.filter(s => s.enabled).length,
+        pendingSourceCount: sources.filter(s => s.status === 'pending').length,
         docCount: totalDocs,
         chunkCount: totalChunks,
         noteCount: totalNotes,
+        mailCount: totalMails,
         topicCount: topics.length,
       },
       build: this.buildState,
+      distill: this.distillState,
       refreshPlan,
     }
   }
@@ -187,11 +242,27 @@ export class KnowledgeService {
     const plan = this.getRefreshPlan()
     if (!plan.enabled || this.buildState.running) return
     if (Date.now() - (plan.lastRunAt || 0) < plan.intervalMinutes * 60_000) return
-    const sources = this.store.listSources().filter(s => s.enabled && (s.kind !== 'web' || plan.includeWeb))
+    const sources = this.store.listSources().filter(s => s.enabled && s.status !== 'pending' && (s.kind !== 'web' && s.kind !== 'browser' || plan.includeWeb))
     this.store.setMeta('refreshPlan', { ...plan, lastRunAt: Date.now() })
     for (const src of sources) {
       await this.syncSource(src.id).catch(() => {})
     }
+  }
+
+  // --- Source registration (1-step immediate or 2-stage prepare -> build) ---
+
+  async prepareFolder(folderPath, name = '') {
+    const resolved = await canonicalRoot(folderPath)
+    const files = await scanLocalFolder(resolved)
+    const label = String(name || '').trim() || path.basename(resolved)
+    const source = this.store.createSource({
+      kind: 'folder',
+      name: label,
+      uri: resolved,
+      config: { previewCount: files.length },
+      status: 'pending',
+    })
+    return { source, fileCount: files.length }
   }
 
   async addFolder(folderPath, name = '') {
@@ -201,11 +272,51 @@ export class KnowledgeService {
     return this.syncSource(source.id)
   }
 
+  async prepareMailFolder(folderPath, name = '') {
+    const resolved = await canonicalRoot(folderPath)
+    const files = await scanLocalFolder(resolved, { exts: MAIL_SOURCE_EXTS })
+    const label = String(name || '').trim() || path.basename(resolved)
+    const source = this.store.createSource({
+      kind: 'mail',
+      name: label,
+      uri: `mail://${resolved}`,
+      config: { dir: resolved, previewCount: files.length },
+      status: 'pending',
+    })
+    return { source, fileCount: files.length }
+  }
+
+  async addMailFolder(folderPath, name = '') {
+    const resolved = await canonicalRoot(folderPath)
+    const label = String(name || '').trim() || path.basename(resolved)
+    const source = this.store.createSource({
+      kind: 'mail',
+      name: label,
+      uri: `mail://${resolved}`,
+      config: { dir: resolved },
+    })
+    return this.syncSource(source.id)
+  }
+
+  async prepareWeb(url, { name = '', browser = false } = {}) {
+    const cleanUrl = browser ? safeBrowserUrl(url).href : url.trim()
+    const label = String(name || '').trim() || new URL(cleanUrl).hostname
+    const source = this.store.createSource({
+      kind: browser ? 'browser' : 'web',
+      name: label,
+      uri: cleanUrl,
+      config: { browser: Boolean(browser) },
+      status: 'pending',
+    })
+    return { source }
+  }
+
   async addWebSource(url, name = '') {
     const fetched = await fetchPublicWebDocument(url)
     const label = String(name || '').trim() || fetched.title
     const source = this.store.createSource({ kind: 'web', name: label, uri: fetched.url })
     const chunks = chunkSections([{ location: '正文', text: fetched.markdown }])
+    const metrics = extractDocumentMetrics(fetched.title, fetched.markdown)
     this.store.upsertDocument(source.id, {
       relPath: 'page.md',
       title: fetched.title,
@@ -214,10 +325,108 @@ export class KnowledgeService {
       mtimeMs: Date.now(),
       sha256: fetched.sha256,
       chunks,
+      metrics,
     })
     this.store.refreshSourceStats(source.id, null)
     this.synthesizer.invalidatePreviews()
     return this.store.getSource(source.id)
+  }
+
+  /** Opens the user's system Chrome/Edge window via loopback CDP so they can log in interactively. */
+  async browserLogin(url) {
+    return this.browser.login(url)
+  }
+
+  /** Captures an authenticated web page through the user's own browser CDP session and indexes it cleanly. */
+  async addBrowserSource(url, name = '') {
+    const fetched = await this.browser.read(url)
+    const label = String(name || '').trim() || fetched.title
+    const source = this.store.createSource({ kind: 'browser', name: label, uri: fetched.url, config: { browser: true } })
+    const chunks = chunkSections([{ location: '正文', text: fetched.markdown }])
+    const metrics = extractDocumentMetrics(fetched.title, fetched.markdown)
+    this.store.upsertDocument(source.id, {
+      relPath: 'page.md',
+      title: fetched.title,
+      ext: '.md',
+      sizeBytes: fetched.sizeBytes,
+      mtimeMs: Date.now(),
+      sha256: fetched.sha256,
+      chunks,
+      metrics,
+    })
+    this.store.refreshSourceStats(source.id, null)
+    this.synthesizer.invalidatePreviews()
+    return this.store.getSource(source.id)
+  }
+
+  /** Discovers optional external connectors (e.g. Coremail adapter installed under <dataDir>/connectors/). */
+  async discoverConnectors() {
+    const connectors = await listConnectors(this.engine.dataDir)
+    const pythonExecutable = this.engine.python?.pythonExecutable || null
+    const items = []
+    for (const connector of connectors) {
+      try {
+        const res = await runConnector(connector, 'discover', {}, { pythonExecutable })
+        items.push({
+          id: connector.id,
+          name: connector.name,
+          kind: connector.kind,
+          description: connector.description,
+          available: true,
+          scopes: Array.isArray(res?.scopes) ? res.scopes : [],
+        })
+      } catch (err) {
+        items.push({
+          id: connector.id,
+          name: connector.name,
+          kind: connector.kind,
+          description: connector.description,
+          available: false,
+          error: err.message,
+          scopes: [],
+        })
+      }
+    }
+    return items
+  }
+
+  async listConnectorChildren(connectorId, scope) {
+    const connectors = await listConnectors(this.engine.dataDir)
+    const connector = connectors.find(c => c.id === connectorId)
+    if (!connector) throw new Error(`未安装连接器：${connectorId}`)
+    const pythonExecutable = this.engine.python?.pythonExecutable || null
+    return runConnector(connector, 'list', { scope }, { pythonExecutable })
+  }
+
+  async addConnectorSource({ connectorId, scope, name = '', stageOnly = false }) {
+    const connectors = await listConnectors(this.engine.dataDir)
+    const connector = connectors.find(c => c.id === connectorId)
+    if (!connector) throw new Error(`未安装连接器：${connectorId}`)
+    const scopeKey = typeof scope === 'string' ? scope : JSON.stringify(scope || {})
+    const uri = `connector://${connector.id}/${encodeURIComponent(scopeKey)}`
+    const label = String(name || '').trim() || `${connector.name}`
+    const source = this.store.createSource({
+      kind: 'connector',
+      name: label,
+      uri,
+      config: { connectorId: connector.id, scope },
+      status: stageOnly ? 'pending' : 'idle',
+    })
+    if (stageOnly) return source
+    return this.syncSource(source.id)
+  }
+
+  /** Builds all pending sources (or specific sourceIds) in one batch. */
+  async buildKnowledge(sourceIds = null) {
+    const all = this.store.listSources()
+    const targets = Array.isArray(sourceIds) && sourceIds.length
+      ? all.filter(s => sourceIds.includes(s.id))
+      : all.filter(s => s.status === 'pending' || (s.enabled && s.updatedAt === 0 && s.kind !== 'default'))
+    const built = []
+    for (const src of targets) {
+      built.push(await this.syncSource(src.id))
+    }
+    return { built }
   }
 
   /** Saves uploaded browser files directly into the default knowledge folder and indexes them immediately. */
@@ -231,7 +440,7 @@ export class KnowledgeService {
       const safe = safeFileName(file.name)
       const ext = path.extname(safe).toLowerCase()
       if (!ALL_SUPPORTED_EXTS.has(ext)) {
-        throw new Error(`暂不支持的文件格式：${safe}（支持 Word/Excel/PPT/PDF/MD/TXT/CSV/HTML/EML）`)
+        throw new Error(`暂不支持的文件格式：${safe}（支持 Word/Excel/PPT/PDF/MD/TXT/CSV/HTML/MHTML/EML/EMLX/MBOX）`)
       }
       const target = path.join(this.defaultDocsDir, safe)
       await fs.writeFile(target, file.buffer)
@@ -280,7 +489,7 @@ export class KnowledgeService {
     return { ok: true }
   }
 
-  /** Incrementally indexes one source (folder/default/web), reporting progress and explicit per-file errors. */
+  /** Incrementally indexes one source (folder/default/mail/web/browser/connector). */
   syncSource(sourceId) {
     const task = this.buildTail.then(() => this.#syncSourceNow(sourceId))
     this.buildTail = task.catch(() => {})
@@ -295,9 +504,12 @@ export class KnowledgeService {
 
     const errors = []
     try {
-      if (source.kind === 'web') {
-        const fetched = await fetchPublicWebDocument(source.uri)
+      if (source.kind === 'web' || source.kind === 'browser') {
+        const fetched = source.kind === 'browser'
+          ? await this.browser.read(source.uri)
+          : await fetchPublicWebDocument(source.uri)
         const chunks = chunkSections([{ location: '正文', text: fetched.markdown }])
+        const metrics = extractDocumentMetrics(fetched.title, fetched.markdown)
         this.store.upsertDocument(sourceId, {
           relPath: 'page.md',
           title: fetched.title,
@@ -306,6 +518,7 @@ export class KnowledgeService {
           mtimeMs: Date.now(),
           sha256: fetched.sha256,
           chunks,
+          metrics,
         })
         this.store.refreshSourceStats(sourceId, null)
         this.synthesizer.invalidatePreviews()
@@ -313,27 +526,76 @@ export class KnowledgeService {
         return this.store.getSource(sourceId)
       }
 
-      const rootDir = await canonicalRoot(source.uri)
-      const scanned = await scanLocalFolder(rootDir)
-      const existingMap = this.store.listSourceDocsMap(sourceId)
-      const seenPaths = new Set(scanned.map(f => f.relPath))
-
-      // Remove deleted files from index
-      const removedIds = []
-      for (const [relPath, doc] of existingMap.entries()) {
-        if (!seenPaths.has(relPath)) removedIds.push(doc.id)
+      if (source.kind === 'connector') {
+        const connectors = await listConnectors(this.engine.dataDir)
+        const connector = connectors.find(c => c.id === source.config?.connectorId)
+        if (!connector) throw new Error(`连接器 ${source.config?.connectorId || ''} 未安装或已移除`)
+        const pythonExecutable = this.engine.python?.pythonExecutable || null
+        const res = await runConnector(connector, 'extract', { scope: source.config?.scope }, { pythonExecutable })
+        const items = Array.isArray(res?.documents) ? res.documents : []
+        const existingMap = this.store.listSourceDocsMap(sourceId)
+        const seen = new Set()
+        this.#emitBuild({ running: true, sourceId, sourceName: source.name, processed: 0, total: items.length, errors: [] })
+        let processed = 0
+        for (const item of items) {
+          const relPath = String(item.relPath || `item-${processed + 1}.eml`)
+          seen.add(relPath)
+          const chunks = chunkSections(item.sections || [])
+          if (chunks.length) {
+            const mailMeta = item.mailMeta ? {
+              ...item.mailMeta,
+              threadKey: item.mailMeta.threadKey || computeThreadKey(item.mailMeta),
+            } : null
+            const title = String(item.title || relPath)
+            const metrics = extractDocumentMetrics(title, chunksText(chunks))
+            this.store.upsertDocument(sourceId, {
+              relPath,
+              title,
+              ext: item.ext || '.eml',
+              sizeBytes: item.sizeBytes || chunksText(chunks).length,
+              mtimeMs: item.mtimeMs || Date.now(),
+              sha256: item.sha256 || `${relPath}:${chunks.length}`,
+              chunks,
+              mailMeta,
+              metrics,
+            })
+          }
+          processed += 1
+          this.#emitBuild({ processed })
+        }
+        const removedIds = []
+        for (const [relPath, doc] of existingMap.entries()) {
+          if (!seen.has(relPath)) removedIds.push(doc.id)
+        }
+        if (removedIds.length) this.store.deleteDocumentsByIds(removedIds)
+        this.store.refreshSourceStats(sourceId, null)
+        this.synthesizer.invalidatePreviews()
+        this.#emitBuild({ running: false, processed: items.length, total: items.length, errors: [] })
+        return this.store.getSource(sourceId)
       }
-      if (removedIds.length) this.store.deleteDocumentsByIds(removedIds)
+
+      const rawDir = source.kind === 'mail' ? (source.config?.dir || source.uri.replace(/^mail:\/\//, '')) : source.uri
+      const rootDir = await canonicalRoot(rawDir)
+      const exts = source.kind === 'mail' ? MAIL_SOURCE_EXTS : ALL_SUPPORTED_EXTS
+      const scanned = await scanLocalFolder(rootDir, { exts })
+      const existingMap = this.store.listSourceDocsMap(sourceId)
+      const seenPaths = new Set()
+      for (const f of scanned) seenPaths.add(f.relPath)
 
       // Determine changed/new files
       const toIndex = []
+      const mboxFiles = []
       for (const file of scanned) {
+        if (MBOX_EXTS.has(file.ext)) {
+          mboxFiles.push(file)
+          continue
+        }
         const prev = existingMap.get(file.relPath)
         if (prev && prev.mtime_ms === file.mtimeMs && prev.size_bytes === file.sizeBytes) continue
         toIndex.push(file)
       }
 
-      const total = toIndex.length
+      const total = toIndex.length + mboxFiles.length
       let processed = 0
       this.#emitBuild({ running: true, sourceId, sourceName: source.name, processed: 0, total, errors: [] })
 
@@ -351,26 +613,43 @@ export class KnowledgeService {
             this.#emitBuild({ processed })
             continue
           }
-          const rawText = buf.toString('utf8').replace(/^\uFEFF/, '')
+          let title = file.title
           let sections
-          if (HTML_EXTS.has(file.ext)) {
+          let mailMeta = null
+          if (MAIL_EXTS.has(file.ext)) {
+            const folder = path.dirname(file.relPath) === '.' ? '' : path.dirname(file.relPath)
+            const parsed = await extractEmlDocument(buf, { fallbackTitle: file.title, folder })
+            title = parsed.title || file.title
+            sections = parsed.sections
+            mailMeta = parsed.mailMeta
+          } else if (MHTML_EXTS.has(file.ext)) {
+            const parsed = await extractMhtmlDocument(buf, file.title)
+            title = parsed.title || file.title
+            sections = parsed.sections
+          } else if (HTML_EXTS.has(file.ext)) {
+            const rawText = buf.toString('utf8').replace(/^\uFEFF/, '')
             const parsed = await extractHtmlMarkdown(rawText)
+            title = parsed.title || file.title
             sections = [{ location: '正文', text: parsed.content }]
           } else {
+            const rawText = buf.toString('utf8').replace(/^\uFEFF/, '')
             sections = [{ location: '正文', text: rawText }]
           }
           const chunks = chunkSections(sections)
           if (!chunks.length) {
             errors.push(`${file.relPath}: 未提取到有效文本`)
           } else {
+            const metrics = extractDocumentMetrics(title, chunksText(chunks))
             this.store.upsertDocument(sourceId, {
               relPath: file.relPath,
-              title: file.title,
+              title,
               ext: file.ext,
               sizeBytes: file.sizeBytes,
               mtimeMs: file.mtimeMs,
               sha256,
               chunks,
+              mailMeta,
+              metrics,
             })
           }
         } catch (err) {
@@ -380,9 +659,8 @@ export class KnowledgeService {
         this.#emitBuild({ processed, errors: [...errors] })
       }
 
-      if (binaryBatch.length) {
+      if (binaryBatch.length || mboxFiles.length) {
         const pythonExe = await this.#ensurePythonReady()
-        // Process binary files in small batches of 12 to keep progress responsive
         for (let i = 0; i < binaryBatch.length; i += 12) {
           const slice = binaryBatch.slice(i, i + 12)
           const res = await runPythonHelper(pythonExe, 'extract', {
@@ -400,6 +678,7 @@ export class KnowledgeService {
                 if (!chunks.length) {
                   errors.push(`${file.relPath}: 未提取到有效文本（扫描版 PDF 暂不支持 OCR）`)
                 } else {
+                  const metrics = extractDocumentMetrics(file.title, chunksText(chunks))
                   this.store.upsertDocument(sourceId, {
                     relPath: file.relPath,
                     title: file.title,
@@ -408,6 +687,7 @@ export class KnowledgeService {
                     mtimeMs: file.mtimeMs,
                     sha256,
                     chunks,
+                    metrics,
                   })
                 }
               }
@@ -418,7 +698,48 @@ export class KnowledgeService {
             this.#emitBuild({ processed, errors: [...errors] })
           }
         }
+
+        for (const mboxFile of mboxFiles) {
+          try {
+            const folder = path.dirname(mboxFile.relPath) === '.' ? '' : path.dirname(mboxFile.relPath)
+            const res = await runPythonHelper(pythonExe, 'extract_mbox', { path: mboxFile.fullPath })
+            for (const msg of res.messages || []) {
+              const msgRel = `${mboxFile.relPath}#${msg.index}`
+              seenPaths.add(msgRel)
+              const chunks = chunkSections(msg.sections || [])
+              if (!chunks.length) continue
+              const mailMeta = {
+                ...msg.mailMeta,
+                folder: folder || path.basename(mboxFile.relPath, '.mbox'),
+                threadKey: computeThreadKey(msg.mailMeta || {}),
+              }
+              const metrics = extractDocumentMetrics(msg.title, chunksText(chunks))
+              this.store.upsertDocument(sourceId, {
+                relPath: msgRel,
+                title: msg.title,
+                ext: '.eml',
+                sizeBytes: msg.sizeBytes || 0,
+                mtimeMs: mboxFile.mtimeMs,
+                sha256: msg.sha256,
+                chunks,
+                mailMeta,
+                metrics,
+              })
+            }
+          } catch (err) {
+            errors.push(`${mboxFile.relPath}: ${err.message}`)
+          }
+          processed += 1
+          this.#emitBuild({ processed, errors: [...errors] })
+        }
       }
+
+      // Remove deleted files/messages from index
+      const removedIds = []
+      for (const [relPath, doc] of existingMap.entries()) {
+        if (!seenPaths.has(relPath)) removedIds.push(doc.id)
+      }
+      if (removedIds.length) this.store.deleteDocumentsByIds(removedIds)
 
       const summaryError = errors.length ? `${errors.length} 个文件未能解析（${errors[0]}）` : null
       this.store.refreshSourceStats(sourceId, summaryError)
@@ -447,6 +768,49 @@ export class KnowledgeService {
     const note = await this.synthesizer.summarizeDocument(detail)
     this.store.saveNote(docId, { docSha256: detail.sha256, ...note })
     return this.getDocumentDetail(docId)
+  }
+
+  /** Background non-blocking batch distillation for pending/stale documents with instant Stop support. */
+  startDistill({ sourceId = '', docIds = null } = {}) {
+    if (this.distillState.running) return this.distillState
+    const docs = Array.isArray(docIds) && docIds.length
+      ? docIds.map(id => this.store.getDocumentDetail(id)).filter(Boolean)
+      : this.store.listDocuments({ sourceId, limit: 200 }).filter(d => !d.note || d.note.stale)
+    if (!docs.length) {
+      this.#emitDistill({ running: false, processed: 0, total: 0, currentTitle: '', stopped: false, errors: [] })
+      return this.distillState
+    }
+
+    this.distillStopRequested = false
+    this.#emitDistill({ running: true, processed: 0, total: docs.length, currentTitle: docs[0].title, stopped: false, errors: [] })
+    const errors = []
+    this.distillPromise = (async () => {
+      let processed = 0
+      for (const doc of docs) {
+        if (this.distillStopRequested) break
+        this.#emitDistill({ currentTitle: doc.title })
+        try {
+          await this.distillDocumentNote(doc.id)
+        } catch (err) {
+          errors.push(`${doc.title}: ${err.message}`)
+        }
+        processed += 1
+        this.#emitDistill({ processed, errors: [...errors] })
+      }
+      this.#emitDistill({ running: false, currentTitle: '', stopped: this.distillStopRequested, errors })
+    })().finally(() => {
+      this.distillPromise = null
+    })
+    return this.distillState
+  }
+
+  stopDistill() {
+    this.distillStopRequested = true
+    return this.distillState
+  }
+
+  getDistillStatus() {
+    return this.distillState
   }
 
   deleteDocumentNote(docId) {
@@ -486,16 +850,56 @@ export class KnowledgeService {
     return { ok: true }
   }
 
+  // --- Mail threads, explicit decisions, and general periodic metric statistics ---
+
+  mailThreads(params = {}) {
+    return this.store.listMailThreads(params)
+  }
+
+  mailDecisions(params = {}) {
+    return this.store.findMailDecisions(params)
+  }
+
+  mailEvidence(docId) {
+    return this.getDocumentDetail(docId)
+  }
+
+  statistics({ query = '', sourceId = '' } = {}) {
+    const rows = this.store.queryMetrics({ sourceId })
+    return computeMetricStatistics(rows, query)
+  }
+
   search({ query, sourceId = '', limit = 8 }) {
     const text = String(query || '').trim()
     if (!text) return { query: '', hits: [] }
     return { query: text, hits: this.store.searchChunks({ query: text, sourceId, limit }) }
   }
 
-  /** Direct Q&A (used in KnowledgePage or chat composer). Returns answer or custom-model preview token. */
+  /** Direct Q&A (used in KnowledgePage or isolated chat composer). */
   async ask({ query, sourceId = '', limit = 8, history = [] }) {
     const text = String(query || '').trim()
     if (!text || text.length > 500) throw new Error('请输入 1 至 500 字的问题')
+
+    if (isPeriodicStatisticsQuery(text)) {
+      const stats = this.statistics({ query: text, sourceId })
+      if (stats.rows.length) {
+        const answer = formatStatisticsSummary(stats)
+        const table = buildStatisticsTable(stats)
+        const hits = stats.rows.slice(-12).map((row, idx) => ({
+          ref: `stat-${idx + 1}`,
+          docId: row.docId,
+          sourceId: row.sourceId,
+          sourceName: row.sourceName,
+          title: row.title,
+          ext: '.md',
+          location: row.day,
+          text: stats.metrics.map(m => (typeof row.values[m] === 'number' ? `${m}: ${row.values[m]}${row.units[m] || ''}` : '')).filter(Boolean).join(' · '),
+        }))
+        const exportToken = this.#registerExportPayload({ question: text, answer, hits, table })
+        return { query: text, answer, cited: true, hits, statistics: stats, table, modelId: 'local-metrics', exportToken }
+      }
+    }
+
     const hits = this.store.searchChunks({ query: text, sourceId, limit })
     if (!hits.length) {
       return {
@@ -534,10 +938,10 @@ export class KnowledgeService {
     return token
   }
 
-  /** Exports a Q&A answer + citations as a validated .docx or .xlsx file in memory. */
-  async exportAnswer({ token = null, format = 'docx', title = '', question = '', answer = '', citations = [] }) {
+  /** Exports a Q&A answer + citations (and optional statistics table) as a validated .docx or .xlsx file in memory. */
+  async exportAnswer({ token = null, format = 'docx', title = '', question = '', answer = '', citations = [], table = null }) {
     if (!['docx', 'xlsx'].includes(format)) throw new Error('仅支持导出 docx 或 xlsx 格式')
-    let payload = { title, question, answer, citations }
+    let payload = { title, question, answer, citations, table }
     if (token) {
       const cached = this.exports.get(token)
       if (!cached) throw new Error('导出内容已过期，请重新检索后再导出')
@@ -546,6 +950,7 @@ export class KnowledgeService {
         question: cached.question,
         answer: cached.answer,
         citations: cached.hits,
+        table: cached.table || null,
       }
     }
     if (!payload.answer) throw new Error('没有可导出的回答内容')
@@ -606,6 +1011,8 @@ export class KnowledgeService {
         redacted: Boolean(outcome.redacted),
         modelId: outcome.modelId,
         exportToken: outcome.exportToken,
+        statistics: outcome.statistics || null,
+        table: outcome.table || null,
         hits: (outcome.hits || []).map(h => ({
           ref: h.ref,
           docId: h.docId,

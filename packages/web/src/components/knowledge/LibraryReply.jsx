@@ -33,6 +33,7 @@ export function LibraryTurn({ turn }) {
       question: turn.query,
       answer: turn.answer,
       citations: turn.hits,
+      table: turn.table || null,
     })
     downloadBase64(file)
   })
@@ -58,6 +59,28 @@ export function LibraryTurn({ turn }) {
 
       <div className={css.answerWrap}>
         <Markdown text={turn.answer} />
+        {turn.table?.columns?.length > 0 && turn.table?.rows?.length > 0 && (
+          <div style={{ overflowX: 'auto', marginTop: 8 }}>
+            <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 12.5 }}>
+              <thead>
+                <tr>
+                  {turn.table.columns.map(col => (
+                    <th key={col} style={{ textAlign: 'left', padding: '6px 8px', borderBottom: '1px solid var(--dsw-alias-border-regular)', color: 'var(--dsw-alias-label-secondary)', whiteSpace: 'nowrap' }}>{col}</th>
+                  ))}
+                </tr>
+              </thead>
+              <tbody>
+                {turn.table.rows.map((row, rIdx) => (
+                  <tr key={rIdx}>
+                    {turn.table.columns.map(col => (
+                      <td key={col} style={{ padding: '5px 8px', borderBottom: '1px solid var(--dsw-alias-border-subtle)', whiteSpace: 'nowrap' }}>{row[col] ?? ''}</td>
+                    ))}
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
         {turn.hits?.length > 0 && (
           <div className={css.citations}>
             {turn.hits.map((hit, idx) => (

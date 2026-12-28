@@ -51,7 +51,7 @@ export const folderName = folder => folder.replace(/[\\/]+$/, '').split(/[\\/]/)
 export const useStore = create((set, get) => ({
   ready: false, connected: false, settings: null, skills: [], templates: [], models: null, conversations: [], currentId: null, open: {}, error: null,
   draftWorkspace: null, settingsTab: null, drawerOpen: false, extensions: null, sidebarCollapsed: stored('sidebar-collapsed', 'false') === 'true', theme: stored('theme', 'system'),
-  kbBuild: null, libraryMode: { enabled: false, sourceId: '' }, libraryPending: {},
+  kbBuild: null, kbDistill: null, libraryMode: { enabled: false, sourceId: '' }, libraryPending: {},
 
   /**
    * Subscribes to the server's events and to route changes; returns the unsubscribe function. One
@@ -100,6 +100,7 @@ export const useStore = create((set, get) => ({
     })
     events.addEventListener('run-error', message => set({ error: JSON.parse(message.data).message }))
     events.addEventListener('kb-build', message => set({ kbBuild: JSON.parse(message.data) }))
+    events.addEventListener('kb-distill', message => set({ kbDistill: JSON.parse(message.data) }))
     events.addEventListener('models', message => set({ models: JSON.parse(message.data) }))
     const route = () => {
       const id = routeId()

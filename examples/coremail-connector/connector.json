@@ -1,0 +1,8 @@
+{
+  "id": "coremail",
+  "name": "Coremail 本地邮件连接器",
+  "kind": "mail",
+  "description": "只读自动发现本机 Coremail 客户端账号与逻辑邮件目录并导出标准邮件流",
+  "command": "$PYTHON",
+  "args": ["$DIR/coremail_connector.py"]
+}

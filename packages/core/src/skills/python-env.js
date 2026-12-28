@@ -61,12 +61,19 @@ export class PythonEnvironment {
     if (digest === true) return this
     await fs.mkdir(this.root, { recursive: true })
     if (this.uvStorageRoot !== this.root) await fs.mkdir(this.uvStorageRoot, { recursive: true })
+    const configuredPythonMirror = this.uvEnv.UV_PYTHON_INSTALL_MIRROR || process.env.UV_PYTHON_INSTALL_MIRROR
+    const pythonMirror = configuredPythonMirror && !/pypi(?:\.[^/]+)?\/simple\/?$/i.test(configuredPythonMirror)
+      ? configuredPythonMirror
+      : undefined
+    const env = {
+      ...process.env, ...this.uvEnv, UV_PYTHON_PREFERENCE: 'only-managed',
+      UV_PYTHON_INSTALL_DIR: path.join(this.uvStorageRoot, 'uv-python'),
+      UV_CACHE_DIR: path.join(this.uvStorageRoot, 'uv-cache'),
+    }
+    if (pythonMirror) env.UV_PYTHON_INSTALL_MIRROR = pythonMirror
+    else delete env.UV_PYTHON_INSTALL_MIRROR
     const options = {
-      env: {
-        ...process.env, ...this.uvEnv, UV_PYTHON_PREFERENCE: 'only-managed',
-        UV_PYTHON_INSTALL_DIR: path.join(this.uvStorageRoot, 'uv-python'),
-        UV_CACHE_DIR: path.join(this.uvStorageRoot, 'uv-cache'),
-      },
+      env,
       windowsHide: true,
       signal,
     }

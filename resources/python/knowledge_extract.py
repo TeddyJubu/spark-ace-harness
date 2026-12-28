@@ -2,8 +2,11 @@
 import base64
 import email
 from email import policy
+from email.utils import parsedate_to_datetime
+import hashlib
 import io
 import json
+import mailbox
 import re
 import sys
 import zipfile
@@ -147,6 +150,57 @@ def extract_bytes(suffix, raw):
     return sections
 
 
+def handle_extract_mbox(params):
+    """Extracts individual messages from standard RFC 4155 .mbox files using stdlib mailbox."""
+    file_path = Path(params["path"])
+    max_messages = int(params.get("limit") or 500)
+    messages = []
+    mbox = mailbox.mbox(str(file_path))
+    try:
+        for idx, raw_msg in enumerate(mbox):
+            if idx >= max_messages:
+                break
+            raw_bytes = raw_msg.as_bytes()
+            msg = email.message_from_bytes(raw_bytes, policy=policy.default)
+            subject = clean_text(str(msg.get("Subject") or f"邮件 #{idx + 1}"))[:200]
+            sender = clean_text(str(msg.get("From") or ""))[:240]
+            to = clean_text(str(msg.get("To") or ""))
+            cc = clean_text(str(msg.get("Cc") or ""))
+            recipients = "; ".join([x for x in (to, cc) if x])[:600]
+            date_raw = str(msg.get("Date") or "")
+            sent_at = 0
+            if date_raw:
+                try:
+                    sent_at = int(parsedate_to_datetime(date_raw).timestamp() * 1000)
+                except Exception:
+                    sent_at = 0
+            msg_id = clean_text(str(msg.get("Message-ID") or "")).strip("<>").lower()
+            in_reply = clean_text(str(msg.get("In-Reply-To") or "")).strip("<>").lower()
+            refs = clean_text(str(msg.get("References") or "")).lower()
+            sections = extract_bytes(".eml", raw_bytes)
+            if not sections:
+                continue
+            messages.append({
+                "index": idx + 1,
+                "title": subject,
+                "sha256": hashlib.sha256(raw_bytes).hexdigest(),
+                "sizeBytes": len(raw_bytes),
+                "sections": sections,
+                "mailMeta": {
+                    "messageId": msg_id,
+                    "inReplyTo": in_reply,
+                    "references": refs,
+                    "subject": subject,
+                    "sender": sender,
+                    "recipients": recipients,
+                    "sentAt": sent_at,
+                },
+            })
+    finally:
+        mbox.close()
+    return {"messages": messages}
+
+
 def handle_extract(params):
     results = []
     for item in params.get("files", []):
@@ -242,6 +296,21 @@ def handle_export_xlsx(params):
     ws_summary.column_dimensions["A"].width = 14
     ws_summary.column_dimensions["B"].width = 88
 
+    table = params.get("table")
+    if isinstance(table, dict) and table.get("columns") and table.get("rows"):
+        ws_stats = wb.create_sheet("逐日统计")
+        cols = [str(c) for c in table["columns"]]
+        ws_stats.append(cols)
+        for col_idx in range(1, len(cols) + 1):
+            cell = ws_stats.cell(row=1, column=col_idx)
+            cell.font = bold_font
+            cell.fill = header_fill
+        for row in table["rows"]:
+            ws_stats.append([row.get(c, "") if isinstance(row, dict) else v for c, v in zip(cols, row if isinstance(row, list) else cols)])
+        for col_idx in range(1, len(cols) + 1):
+            col_letter = ws_stats.cell(row=1, column=col_idx).column_letter
+            ws_stats.column_dimensions[col_letter].width = 16 if col_idx > 1 else 14
+
     ws_refs = wb.create_sheet("原文溯源")
     headers = ["编号", "资料来源", "文件名", "定位", "原文片段"]
     ws_refs.append(headers)
@@ -274,6 +343,8 @@ def main():
     params = payload.get("params") or {}
     if op == "extract":
         out = handle_extract(params)
+    elif op == "extract_mbox":
+        out = handle_extract_mbox(params)
     elif op == "export_docx":
         out = handle_export_docx(params)
     elif op == "export_xlsx":

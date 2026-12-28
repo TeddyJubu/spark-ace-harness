@@ -30,6 +30,79 @@ export function stripThink(text) {
   return String(text || '').replace(/<think>[\s\S]*?<\/think>/gi, '').trim()
 }
 
+function normalizeEvidence(text) {
+  return String(text || '').normalize('NFKC').toLowerCase().replace(/[\s,，。；;：:（）()【】[\]"'“”‘’]/g, '')
+}
+
+function numbersIn(text) {
+  return [...String(text || '').matchAll(/\d+(?:\.\d+)?/g)].map(m => m[0])
+}
+
+/** Verifies every distilled fact's quote and numbers against its cited source chunk to prevent 1.7B hallucination. */
+export function validateFacts(rawFacts, sampled) {
+  if (!Array.isArray(rawFacts)) return []
+  const out = []
+  for (const fact of rawFacts.slice(0, 12)) {
+    const refNum = Number(fact?.ref)
+    const matched = Number.isInteger(refNum) && refNum >= 1 && refNum <= sampled.length ? sampled[refNum - 1] : null
+    const text = String(fact?.text || '').trim().slice(0, 280)
+    const quote = String(fact?.quote || '').trim().slice(0, 220)
+    if (!matched || !text) continue
+    const sourceNorm = normalizeEvidence(matched.text)
+    if (quote) {
+      const quoteNorm = normalizeEvidence(quote)
+      if (quoteNorm.length >= 4 && !sourceNorm.includes(quoteNorm.slice(0, Math.min(quoteNorm.length, 24)))) continue
+    }
+    const sourceNumbers = new Set(numbersIn(matched.text))
+    if (sourceNumbers.size && numbersIn(text).some(num => num.length >= 2 && !sourceNumbers.has(num))) continue
+    out.push({
+      kind: ['事实', '决策', '待办', '风险'].includes(fact?.kind) ? fact.kind : '事实',
+      text,
+      location: matched.location || '',
+      quote: quote || matched.text.slice(0, 120),
+    })
+    if (out.length >= 8) break
+  }
+  return out
+}
+
+function selectNoteChunks(chunks, limit = 16) {
+  if (chunks.length <= limit) return chunks
+  const head = Math.floor(limit * 0.5)
+  const tail = Math.floor(limit * 0.25)
+  const midCount = limit - head - tail
+  const indices = new Set()
+  for (let i = 0; i < head; i += 1) indices.add(i)
+  for (let i = chunks.length - tail; i < chunks.length; i += 1) indices.add(i)
+  const midSpan = chunks.length - head - tail
+  for (let i = 0; i < midCount; i += 1) {
+    indices.add(head + Math.floor((i * midSpan) / Math.max(1, midCount)))
+  }
+  return [...indices].sort((a, b) => a - b).map(i => chunks[i])
+}
+
+function extractMailRuleCards(sampled) {
+  const cards = []
+  const rules = [
+    ['风险', /风险|阻塞|延期|延误|故障|逾期|待解决|risk\b|delay|blocked/i],
+    ['待办', /待办|截止|跟进|负责人|需[要补]?[完提交]|请于|todo\b|due\b|action item/i],
+    ['决策', /决定|决议|确认|同意|批准|通过|定版|approved|decided|agreed/i],
+  ]
+  for (const [idx, excerpt] of sampled.entries()) {
+    const body = String(excerpt.text || '')
+      .replace(/(^|\n)\s*>.*(?=\n|$)/g, '')
+      .replace(/(^|\n)\s*(?:[-—]{2,}\s*)?(?:原始邮件|原邮件|original message|from)\s*:?[\s\S]*$/i, '$1')
+    for (const sentence of body.split(/(?<=[。！？；!?])|\r?\n/).map(s => s.trim()).filter(s => s.length >= 6)) {
+      if (/是否|能否|请确认|有没有|为什么|[？?]$/.test(sentence)) continue
+      const hit = rules.find(([, re]) => re.test(sentence))
+      if (!hit) continue
+      cards.push({ kind: hit[0], text: sentence.slice(0, 260), location: excerpt.location || '', quote: sentence.slice(0, 180) })
+      if (cards.length >= 6) return cards
+    }
+  }
+  return cards
+}
+
 export function parseJsonObject(text) {
   const cleaned = stripThink(text).replace(/^```(?:json)?\s*|\s*```$/g, '').trim()
   const start = cleaned.indexOf('{')
@@ -251,9 +324,9 @@ export class KnowledgeSynthesizer {
     return { ...result, query: item.query, hits: chosen, redacted }
   }
 
-  /** Distills structured document note (summary, tags, cited facts) from document chunks. */
+  /** Distills structured document note (summary, tags, cited & fact-verified facts) from document chunks. */
   async summarizeDocument(docDetail) {
-    const sampled = docDetail.chunks.slice(0, 12).map((c, i) => ({
+    const sampled = selectNoteChunks(docDetail.chunks, 16).map((c, i) => ({
       ref: i + 1,
       location: c.location,
       text: c.text.slice(0, 900),
@@ -271,18 +344,10 @@ export class KnowledgeSynthesizer {
     const tags = Array.isArray(data.tags)
       ? [...new Set(data.tags.map(t => String(t || '').trim().slice(0, 32)).filter(Boolean))].slice(0, 8)
       : []
-    const facts = Array.isArray(data.facts)
-      ? data.facts.slice(0, 8).map(f => {
-          const refNum = Number(f?.ref)
-          const matched = refNum >= 1 && refNum <= sampled.length ? sampled[refNum - 1] : null
-          return {
-            kind: ['事实', '决策', '待办', '风险'].includes(f?.kind) ? f.kind : '事实',
-            text: String(f?.text || '').trim().slice(0, 260),
-            location: matched?.location || '',
-            quote: String(f?.quote || '').trim().slice(0, 220),
-          }
-        }).filter(f => f.text)
-      : []
+    let facts = validateFacts(data.facts, sampled)
+    if (!facts.length && docDetail.mail) {
+      facts = extractMailRuleCards(sampled)
+    }
 
     return { summary, tags, facts, modelId }
   }

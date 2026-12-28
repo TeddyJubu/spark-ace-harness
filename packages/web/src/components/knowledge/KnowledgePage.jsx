@@ -8,7 +8,7 @@ import { FileTypeIcon } from '../../ui/FileTypeIcon.jsx'
 import { Markdown } from '../../ui/Markdown.jsx'
 import css from './KnowledgePage.module.css'
 
-const UPLOAD_ACCEPT = '.docx,.xlsx,.pptx,.pdf,.md,.markdown,.txt,.csv,.tsv,.json,.yaml,.yml,.sql,.log,.html,.htm,.eml'
+const UPLOAD_ACCEPT = '.docx,.xlsx,.pptx,.pdf,.md,.markdown,.txt,.csv,.tsv,.json,.yaml,.yml,.sql,.log,.html,.htm,.mhtml,.mht,.eml,.emlx,.mbox'
 
 function downloadBase64({ name, content }) {
   const bytes = Uint8Array.from(atob(content), c => c.charCodeAt(0))
@@ -42,9 +42,11 @@ export function KnowledgePage({ onBack }) {
   const { api, pick, guard } = useStore.getState()
   const settings = useStore(s => s.settings)
   const kbBuild = useStore(s => s.kbBuild)
+  const kbDistill = useStore(s => s.kbDistill)
   const isLocal = settings?.model?.source === 'local'
 
   const [tab, setTab] = useState('qa')
+  const [qaView, setQaView] = useState('ask') // 'ask' | 'threads' | 'decisions' | 'stats'
   const [overview, setOverview] = useState(null)
   const [documents, setDocuments] = useState([])
   const [docSearch, setDocSearch] = useState('')
@@ -60,7 +62,11 @@ export function KnowledgePage({ onBack }) {
   const [uploading, setUploading] = useState(false)
   const [webFormOpen, setWebFormOpen] = useState(false)
   const [webUrl, setWebUrl] = useState('')
+  const [webBrowserMode, setWebBrowserMode] = useState(false)
   const [webBusy, setWebBusy] = useState(false)
+  const [mailPanelOpen, setMailPanelOpen] = useState(false)
+  const [connectors, setConnectors] = useState([])
+  const [connectorBusy, setConnectorBusy] = useState(false)
   const [refreshMenuOpen, setRefreshMenuOpen] = useState(false)
   const uploadInputRef = useRef(null)
 
@@ -72,6 +78,11 @@ export function KnowledgePage({ onBack }) {
   const [customPreview, setCustomPreview] = useState(null)
   const [previewRefs, setPreviewRefs] = useState(() => new Set())
   const [previewRedact, setPreviewRedact] = useState(true)
+
+  const [mailThreads, setMailThreads] = useState([])
+  const [mailDecisions, setMailDecisions] = useState([])
+  const [statsData, setStatsData] = useState(null)
+  const [filterText, setFilterText] = useState('')
 
   const [distillBusy, setDistillBusy] = useState(false)
   const [topicName, setTopicName] = useState('')
@@ -101,6 +112,17 @@ export function KnowledgePage({ onBack }) {
 
   useEffect(() => { void guard(() => refreshAll()) }, [])
   useEffect(() => { if (kbBuild && !kbBuild.running) void guard(() => refreshAll()) }, [kbBuild?.running])
+  useEffect(() => { if (kbDistill && !kbDistill.running) void guard(() => refreshAll()) }, [kbDistill?.running])
+
+  useEffect(() => {
+    if (qaView === 'threads') {
+      void guard(async () => setMailThreads(await api('kbMailThreads', { query: filterText, sourceId: qaScope })))
+    } else if (qaView === 'decisions') {
+      void guard(async () => setMailDecisions(await api('kbMailDecisions', { query: filterText, sourceId: qaScope })))
+    } else if (qaView === 'stats') {
+      void guard(async () => setStatsData(await api('kbStatistics', { query: filterText, sourceId: qaScope })))
+    }
+  }, [qaView, qaScope, filterText, overview?.stats?.docCount])
 
   useEffect(() => {
     const timer = setTimeout(() => {
@@ -175,7 +197,9 @@ export function KnowledgePage({ onBack }) {
     if (!webUrl.trim()) return
     setWebBusy(true)
     try {
-      const added = await api('kbAddWeb', webUrl.trim())
+      const added = webBrowserMode
+        ? await api('kbAddBrowserWeb', webUrl.trim())
+        : await api('kbAddWeb', webUrl.trim())
       setWebUrl('')
       setWebFormOpen(false)
       await refreshAll()
@@ -185,6 +209,54 @@ export function KnowledgePage({ onBack }) {
     } finally {
       setWebBusy(false)
     }
+  }
+
+  async function handleBrowserLogin() {
+    if (!webUrl.trim()) return
+    setWebBusy(true)
+    try {
+      await api('kbBrowserLogin', webUrl.trim())
+      showFlash(zh ? '已打开本机浏览器，登录并停留目标页后点「采集入库」' : 'Browser opened; sign in then click Capture')
+    } catch (error) {
+      useStore.setState({ error: error.message })
+    } finally {
+      setWebBusy(false)
+    }
+  }
+
+  async function handleOpenMailPanel() {
+    const next = !mailPanelOpen
+    setMailPanelOpen(next)
+    setWebFormOpen(false)
+    if (next) {
+      setConnectorBusy(true)
+      try {
+        setConnectors(await api('kbDiscoverConnectors'))
+      } catch {
+        setConnectors([])
+      } finally {
+        setConnectorBusy(false)
+      }
+    }
+  }
+
+  async function handlePrepareMailFolder() {
+    const folder = await pick({ mode: 'directory', title: zh ? '选择邮件目录（EML / EMLX / MBOX）' : 'Select mail folder' })
+    if (!folder) return
+    await guard(async () => {
+      const res = await api('kbPrepareMailFolder', folder)
+      setMailPanelOpen(false)
+      await refreshAll()
+      showFlash(zh ? `已登记「${res.source.name}」（发现 ${res.fileCount} 个邮件文件），点击「构建」开始索引` : `Staged ${res.source.name} (${res.fileCount} files)`)
+    })
+  }
+
+  async function handleBuildPending() {
+    await guard(async () => {
+      const res = await api('kbBuildKnowledge')
+      await refreshAll()
+      showFlash(zh ? `已完成 ${res.built.length} 个来源构建` : `Built ${res.built.length} source(s)`)
+    })
   }
 
   async function handleImportSamples() {
@@ -245,6 +317,7 @@ export function KnowledgePage({ onBack }) {
         question: item.query,
         answer: item.answer,
         citations: item.hits,
+        table: item.table || null,
       })
       downloadBase64(file)
       showFlash(zh ? `已导出 ${file.name}` : `Exported ${file.name}`)
@@ -400,9 +473,13 @@ export function KnowledgePage({ onBack }) {
               <Icon name="folder-open-outline" size={14} />
               <span>{zh ? '文件夹' : 'Folder'}</span>
             </button>
-            <button type="button" className={css.addBtn} onClick={() => setWebFormOpen(v => !v)}>
+            <button type="button" className={css.addBtn} onClick={() => { setWebFormOpen(v => !v); setMailPanelOpen(false) }}>
               <Icon name="globe-outline" size={14} />
-              <span>{zh ? '网页' : 'Web URL'}</span>
+              <span>{zh ? '网页' : 'Web'}</span>
+            </button>
+            <button type="button" className={css.addBtn} onClick={() => void handleOpenMailPanel()}>
+              <Icon name="mail-read-outline" size={14} />
+              <span>{zh ? '邮件' : 'Mail'}</span>
             </button>
           </div>
 
@@ -410,13 +487,58 @@ export function KnowledgePage({ onBack }) {
             <form className={css.webAddBox} onSubmit={handleAddWeb}>
               <input className={css.input} type="url" required placeholder="https://..." value={webUrl}
                 onChange={e => setWebUrl(e.target.value)} />
+              <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 12, color: 'var(--dsw-alias-label-secondary)' }}>
+                <input type="checkbox" checked={webBrowserMode} onChange={e => setWebBrowserMode(e.target.checked)} />
+                <span>{zh ? '需要登录的网页（本机浏览器采集）' : 'Authenticated page (local browser CDP)'}</span>
+              </label>
               <div className={css.rowBetween}>
                 <button type="button" className={css.ghostBtn} onClick={() => setWebFormOpen(false)}>{t('取消')}</button>
-                <button type="submit" className={clsx(css.primaryBtn, css.primaryBtnSm)} disabled={webBusy}>
-                  {webBusy ? (zh ? '提取中…' : 'Fetching…') : (zh ? '导入' : 'Import')}
-                </button>
+                <div style={{ display: 'flex', gap: 6 }}>
+                  {webBrowserMode && (
+                    <button type="button" className={css.ghostBtn} disabled={webBusy || !webUrl.trim()} onClick={() => void handleBrowserLogin()}>
+                      {zh ? '打开登录' : 'Open'}
+                    </button>
+                  )}
+                  <button type="submit" className={clsx(css.primaryBtn, css.primaryBtnSm)} disabled={webBusy}>
+                    {webBusy ? (zh ? '采集中…' : 'Working…') : webBrowserMode ? (zh ? '采集入库' : 'Capture') : (zh ? '导入' : 'Import')}
+                  </button>
+                </div>
               </div>
             </form>
+          )}
+
+          {mailPanelOpen && (
+            <div className={css.webAddBox}>
+              <button type="button" className={clsx(css.primaryBtn, css.primaryBtnSm)} style={{ width: '100%' }} onClick={() => void handlePrepareMailFolder()}>
+                {zh ? '选择本地邮件目录（EML / EMLX / MBOX）' : 'Select Mail Folder'}
+              </button>
+              {connectorBusy && <div style={{ fontSize: 12, color: 'var(--dsw-alias-label-secondary)' }}>{zh ? '正在检测已安装邮件连接器…' : 'Checking mail connectors…'}</div>}
+              {!connectorBusy && connectors.map(conn => (
+                <div key={conn.id} style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                  <div style={{ fontSize: 12, fontWeight: 600 }}>{conn.name}</div>
+                  {conn.scopes.slice(0, 6).map(sc => (
+                    <button key={sc.id} type="button" className={css.ghostBtn} style={{ textAlign: 'left' }}
+                      onClick={() => void guard(async () => {
+                        await api('kbAddConnectorSource', { connectorId: conn.id, scope: sc.scope, name: sc.label, stageOnly: true })
+                        setMailPanelOpen(false)
+                        await refreshAll()
+                        showFlash(zh ? `已登记「${sc.label}」，点击构建即可索引` : `Staged ${sc.label}`)
+                      })}>
+                      {sc.label}{sc.count ? ` (${sc.count})` : ''}
+                    </button>
+                  ))}
+                </div>
+              ))}
+            </div>
+          )}
+
+          {stats.pendingSourceCount > 0 && (
+            <div className={css.pendingBar}>
+              <span>{zh ? `${stats.pendingSourceCount} 个来源待构建` : `${stats.pendingSourceCount} pending`}</span>
+              <button type="button" className={clsx(css.primaryBtn, css.primaryBtnSm)} disabled={kbBuild?.running} onClick={() => void handleBuildPending()}>
+                {kbBuild?.running ? (zh ? '构建中…' : 'Building…') : (zh ? '立即构建' : 'Build')}
+              </button>
+            </div>
           )}
 
           <div className={css.treeCard}>
@@ -439,9 +561,9 @@ export function KnowledgePage({ onBack }) {
                       </span>
                       <span className={css.sourceTitle} title={src.uri}>{src.name}</span>
                       <span className={css.sourceActions} onClick={e => e.stopPropagation()}>
-                        {src.kind !== 'web' && (
+                        {(src.kind === 'default' || src.kind === 'folder' || src.kind === 'mail') && (
                           <button type="button" className={css.miniBtn} title={zh ? '打开目录' : 'Open folder'}
-                            onClick={() => void guard(() => api('openPath', src.uri))}>
+                            onClick={() => void guard(() => api('openPath', src.kind === 'mail' ? (src.config?.dir || src.uri.replace(/^mail:\/\//, '')) : src.uri))}>
                             <Icon name="folder-open-outline" size={13} />
                           </button>
                         )}
@@ -497,6 +619,140 @@ export function KnowledgePage({ onBack }) {
         <section className={css.mainPane}>
           {tab === 'qa' && (
             <div className={css.qaWrap}>
+              <div className={css.subBar}>
+                <div className={css.subPills}>
+                  {[
+                    ['ask', zh ? '智能问答' : 'Ask'],
+                    ['threads', zh ? '邮件线程' : 'Threads'],
+                    ['decisions', zh ? '明确决策' : 'Decisions'],
+                    ['stats', zh ? '周期统计' : 'Metrics'],
+                  ].map(([id, label]) => (
+                    <button key={id} type="button"
+                      className={clsx(css.subPill, qaView === id && css.subPillActive)}
+                      onClick={() => setQaView(id)}>
+                      {label}
+                    </button>
+                  ))}
+                </div>
+                {qaView !== 'ask' && (
+                  <input className={clsx(css.input, css.subFilter)} type="search" value={filterText}
+                    onChange={e => setFilterText(e.target.value)}
+                    placeholder={qaView === 'stats' ? (zh ? '按指标或日期筛选，如：最近7天 UV…' : 'Filter metrics or dates…') : (zh ? '按主题或关键词筛选…' : 'Filter…')} />
+                )}
+              </div>
+
+              {qaView === 'threads' && (
+                <div className={css.qaScroll}>
+                  {!mailThreads.length ? (
+                    <div className={css.emptyState}>
+                      <h2 className={css.emptyTitle}>{zh ? '暂无匹配的邮件线程' : 'No email threads'}</h2>
+                    </div>
+                  ) : mailThreads.map(th => (
+                    <div key={th.threadKey} className={css.summaryHero}>
+                      <div className={css.rowBetween}>
+                        <strong>{th.subject}</strong>
+                        <span className={css.detailMeta}>{th.messageCount} {zh ? '封' : 'msgs'} · {th.sourceName}</span>
+                      </div>
+                      <div className={css.takeaways} style={{ marginTop: 8 }}>
+                        {th.messages.map(m => (
+                          <div key={m.docId} className={css.takeawayRow} style={{ cursor: 'pointer' }} onClick={() => openDocument(m.docId)}>
+                            <div className={css.takeawayMain}>
+                              <strong>{m.sender || (zh ? '未知发件人' : 'Unknown')}</strong>
+                              <span className={css.detailMeta}>{m.sentAt ? new Date(m.sentAt).toLocaleString() : ''}</span>
+                            </div>
+                            {m.snippet && <div className={css.detailMeta} style={{ marginTop: 4 }}>{m.snippet}</div>}
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {qaView === 'decisions' && (
+                <div className={css.qaScroll}>
+                  {!mailDecisions.length ? (
+                    <div className={css.emptyState}>
+                      <h2 className={css.emptyTitle}>{zh ? '暂无匹配到的明确决策句' : 'No explicit decisions found'}</h2>
+                    </div>
+                  ) : mailDecisions.map((d, idx) => (
+                    <div key={`${d.docId}-${idx}`} className={css.takeawayRow} style={{ cursor: 'pointer' }} onClick={() => openDocument(d.docId)}>
+                      <div className={css.takeawayMain}>
+                        <span className={clsx(css.kindBadge, css.kindDecision)}>{zh ? '决策' : 'Decision'}</span>
+                        <span style={{ flex: 1 }}>{d.decision}</span>
+                      </div>
+                      <div className={css.detailMeta} style={{ marginTop: 4 }}>
+                        {d.subject} · {d.sender}{d.sentAt ? ` · ${new Date(d.sentAt).toLocaleDateString()}` : ''}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {qaView === 'stats' && (
+                <div className={css.qaScroll}>
+                  {!statsData?.rows?.length ? (
+                    <div className={css.emptyState}>
+                      <h2 className={css.emptyTitle}>{zh ? '未识别到带业务日期和数值指标的文档' : 'No dated metric documents found'}</h2>
+                    </div>
+                  ) : (
+                    <div className={css.summaryHero}>
+                      <div className={css.rowBetween}>
+                        <strong>
+                          {zh
+                            ? `覆盖 ${statsData.rows.length} 天 · 缺报 ${statsData.missingDays} 天 · 冲突 ${statsData.conflicts} 天`
+                            : `${statsData.rows.length} days · ${statsData.missingDays} missing · ${statsData.conflicts} conflicts`}
+                        </strong>
+                        <button type="button" className={clsx(css.primaryBtn, css.primaryBtnSm)}
+                          onClick={() => void guard(async () => {
+                            const columns = ['日期', ...statsData.metrics, '版本数', '冲突指标']
+                            const rows = statsData.rows.map(r => {
+                              const o = { '日期': r.day, '版本数': r.versions, '冲突指标': r.conflicts.join('、') || '' }
+                              for (const m of statsData.metrics) o[m] = typeof r.values[m] === 'number' ? r.values[m] : ''
+                              return o
+                            })
+                            const file = await api('kbExport', {
+                              format: 'xlsx',
+                              title: '知识库周期统计',
+                              question: filterText || '周期指标统计',
+                              answer: statsData.summary.map(s => `${s.metric}: 有效 ${s.count} 天${s.sum !== undefined ? `，合计 ${s.sum}${s.unit || ''}` : ''}，最新 ${s.last ?? '-'}${s.unit || ''}`).join('\n'),
+                              table: { columns, rows },
+                            })
+                            downloadBase64(file)
+                            showFlash(zh ? `已导出 ${file.name}` : `Exported ${file.name}`)
+                          })}>
+                          <Icon name="download-outline" size={13} />
+                          <span>{zh ? '导出 Excel' : 'Export Excel'}</span>
+                        </button>
+                      </div>
+                      <div className={css.statsTableWrap}>
+                        <table className={css.statsTable}>
+                          <thead>
+                            <tr>
+                              <th>{zh ? '日期' : 'Date'}</th>
+                              {statsData.metrics.map(m => <th key={m}>{m}</th>)}
+                              <th>{zh ? '状态' : 'Status'}</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {statsData.rows.map(r => (
+                              <tr key={r.day} onClick={() => openDocument(r.docId)} style={{ cursor: 'pointer' }}>
+                                <td>{r.day}</td>
+                                {statsData.metrics.map(m => (
+                                  <td key={m}>{typeof r.values[m] === 'number' ? `${r.values[m]}${r.units[m] || ''}` : '—'}</td>
+                                ))}
+                                <td>{r.conflicts.length ? `${zh ? '冲突' : 'Conflict'}: ${r.conflicts.join('、')}` : (r.versions > 1 ? `${r.versions} 版` : '正常')}</td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {qaView === 'ask' && (
               <div className={css.qaScroll}>
                 {!qaItems.length && !customPreview && (
                   <div className={css.emptyState}>
@@ -532,6 +788,20 @@ export function KnowledgePage({ onBack }) {
                     <article key={item.id} className={css.qaItem}>
                       <div className={css.qaQuestion}>{item.query}</div>
                       <div className={css.qaAnswer}><Markdown text={item.answer} /></div>
+                      {item.table?.columns?.length > 0 && item.table?.rows?.length > 0 && (
+                        <div className={css.statsTableWrap}>
+                          <table className={css.statsTable}>
+                            <thead>
+                              <tr>{item.table.columns.map(col => <th key={col}>{col}</th>)}</tr>
+                            </thead>
+                            <tbody>
+                              {item.table.rows.map((row, rIdx) => (
+                                <tr key={rIdx}>{item.table.columns.map(col => <td key={col}>{row[col] ?? ''}</td>)}</tr>
+                              ))}
+                            </tbody>
+                          </table>
+                        </div>
+                      )}
                       {item.hits?.length > 0 && (
                         <>
                           <div className={css.citationsRow}>
@@ -617,7 +887,9 @@ export function KnowledgePage({ onBack }) {
                   </div>
                 )}
               </div>
+              )}
 
+              {qaView === 'ask' && (
               <div className={css.qaComposer}>
                 <div className={css.qaComposerBox}>
                   <select className={css.scopeSelect} value={qaScope} onChange={e => setQaScope(e.target.value)}>
@@ -633,15 +905,30 @@ export function KnowledgePage({ onBack }) {
                   </button>
                 </div>
               </div>
+              )}
             </div>
           )}
 
           {tab === 'docs' && (
             <div className={css.readerWrap}>
+              {kbDistill?.running && (
+                <div className={css.pendingBar} style={{ margin: '0 0 12px' }}>
+                  <span>{zh ? `后台提炼中 (${kbDistill.processed}/${kbDistill.total})：${kbDistill.currentTitle}` : `Distilling (${kbDistill.processed}/${kbDistill.total})`}</span>
+                  <button type="button" className={css.ghostBtn} onClick={() => void guard(() => api('kbStopDistill'))}>
+                    {zh ? '停止' : 'Stop'}
+                  </button>
+                </div>
+              )}
               {!docDetail ? (
                 <div className={css.emptyState}>
                   <div className={css.emptyIcon}><Icon name="deliver-doc" size={22} /></div>
                   <h2 className={css.emptyTitle}>{zh ? '在左侧选择一份文档' : 'Select a document from the left'}</h2>
+                  {stats.docCount > stats.noteCount && !kbDistill?.running && (
+                    <button type="button" className={css.primaryBtn} onClick={() => void guard(() => api('kbStartDistill', {}))}>
+                      <Icon name="sparkle" size={14} />
+                      <span>{zh ? `后台批量提炼 (${stats.docCount - stats.noteCount} 篇)` : 'Batch distill'}</span>
+                    </button>
+                  )}
                 </div>
               ) : (
                 <div className={css.readerInner}>
@@ -652,14 +939,23 @@ export function KnowledgePage({ onBack }) {
                         <h2>{docDetail.title}</h2>
                         <div className={css.detailMeta}>
                           {docDetail.sourceName} · {docDetail.charCount.toLocaleString()} {zh ? '字' : 'chars'}
+                          {docDetail.mail?.sender ? ` · ${docDetail.mail.sender}` : ''}
+                          {docDetail.mail?.sentAt ? ` · ${new Date(docDetail.mail.sentAt).toLocaleString()}` : ''}
                         </div>
                       </div>
                     </div>
-                    <button type="button" className={clsx(css.primaryBtn, css.primaryBtnSm)} disabled={distillBusy}
-                      onClick={() => void handleDistill(docDetail.id)}>
-                      <Icon name="sparkle" size={13} />
-                      <span>{distillBusy ? (zh ? '提炼中…' : 'Distilling…') : docDetail.note ? (zh ? '更新提炼' : 'Refresh') : (zh ? 'AI 提炼' : 'Distill')}</span>
-                    </button>
+                    <div style={{ display: 'flex', gap: 8 }}>
+                      {stats.docCount > stats.noteCount && !kbDistill?.running && (
+                        <button type="button" className={css.ghostBtn} onClick={() => void guard(() => api('kbStartDistill', {}))}>
+                          {zh ? '批量提炼' : 'Distill all'}
+                        </button>
+                      )}
+                      <button type="button" className={clsx(css.primaryBtn, css.primaryBtnSm)} disabled={distillBusy}
+                        onClick={() => void handleDistill(docDetail.id)}>
+                        <Icon name="sparkle" size={13} />
+                        <span>{distillBusy ? (zh ? '提炼中…' : 'Distilling…') : docDetail.note ? (zh ? '更新提炼' : 'Refresh') : (zh ? 'AI 提炼' : 'Distill')}</span>
+                      </button>
+                    </div>
                   </div>
 
                   {docDetail.note ? (

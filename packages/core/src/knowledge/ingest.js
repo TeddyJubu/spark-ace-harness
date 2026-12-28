@@ -12,8 +12,11 @@ import { Defuddle } from 'defuddle/node'
 
 export const TEXT_EXTS = new Set(['.md', '.markdown', '.txt', '.csv', '.tsv', '.json', '.yaml', '.yml', '.sql', '.log'])
 export const HTML_EXTS = new Set(['.html', '.htm'])
-export const BINARY_EXTS = new Set(['.pdf', '.docx', '.xlsx', '.pptx', '.eml'])
-export const ALL_SUPPORTED_EXTS = new Set([...TEXT_EXTS, ...HTML_EXTS, ...BINARY_EXTS])
+export const MHTML_EXTS = new Set(['.mhtml', '.mht'])
+export const MAIL_EXTS = new Set(['.eml', '.emlx'])
+export const MBOX_EXTS = new Set(['.mbox'])
+export const BINARY_EXTS = new Set(['.pdf', '.docx', '.xlsx', '.pptx'])
+export const ALL_SUPPORTED_EXTS = new Set([...TEXT_EXTS, ...HTML_EXTS, ...MHTML_EXTS, ...MAIL_EXTS, ...MBOX_EXTS, ...BINARY_EXTS])
 
 const SKIP_DIRS = new Set(['node_modules', '__pycache__', '.git', '.venv', 'venv', 'dist', 'build', '.next', '.cache'])
 const MAX_FILES_PER_SOURCE = 2000
@@ -94,7 +97,7 @@ export async function extractHtmlMarkdown(html, url = 'https://local.invalid/doc
  * Safely scans a canonicalized local directory for supported files.
  * Rejects nested symlinks, junctions, and hard-linked files so scans never escape the root.
  */
-export async function scanLocalFolder(rootDir) {
+export async function scanLocalFolder(rootDir, { exts = ALL_SUPPORTED_EXTS } = {}) {
   const files = []
   const stack = [rootDir]
   const visitedDirs = new Set()
@@ -129,8 +132,8 @@ export async function scanLocalFolder(rootDir) {
       } else if (lstat.isFile()) {
         if (lstat.nlink > 1) continue
         const ext = path.extname(entry.name).toLowerCase()
-        if (!ALL_SUPPORTED_EXTS.has(ext)) continue
-        const maxSize = BINARY_EXTS.has(ext) ? MAX_BINARY_FILE_BYTES : MAX_TEXT_FILE_BYTES
+        if (!exts.has(ext)) continue
+        const maxSize = (BINARY_EXTS.has(ext) || MBOX_EXTS.has(ext)) ? MAX_BINARY_FILE_BYTES : MAX_TEXT_FILE_BYTES
         if (lstat.size === 0 || lstat.size > maxSize) continue
         const relPath = path.relative(rootDir, fullPath).split(path.sep).join('/')
         files.push({

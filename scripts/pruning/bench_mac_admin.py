@@ -401,10 +401,11 @@ def run_task(
         before = _inputs_hashes(ws)
         record = root / "trace.json"
         env = os.environ.copy()
-        for k in ("PYTHONPATH", "PYTHONHOME"):
+        for k in ("PYTHONPATH", "PYTHONHOME", "PYTHONSTARTUP"):
             env.pop(k, None)
         env.update({
             "HOME": str(root),
+            "PYTHONNOUSERSITE": "1",
             "SPARK_WALL_MS": str(wall_ms),
             "SPARK_MAX_STEPS": str(max_steps),
             "SPARK_MAX_TOKENS": "300000",

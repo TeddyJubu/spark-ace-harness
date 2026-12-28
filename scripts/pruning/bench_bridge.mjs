@@ -9,11 +9,28 @@ const [workspace, prompt, record] = process.argv.slice(2);
 const dataDir = workspace + '/../runtime-data';
 await fs.mkdir(dataDir, { recursive: true });
 
+// Prevent host/Kaggle sitecustomize.py (e.g. Debian /etc/python3.13/sitecustomize.py importing wrapt)
+// and user-site packages from polluting Python tool stderr inside subprocesses.
+delete process.env.PYTHONPATH;
+delete process.env.PYTHONHOME;
+delete process.env.PYTHONSTARTUP;
+process.env.PYTHONNOUSERSITE = '1';
+const cleanSiteDir = path.join(dataDir, 'clean-site');
+await fs.mkdir(cleanSiteDir, { recursive: true });
+await fs.writeFile(
+  path.join(cleanSiteDir, 'sitecustomize.py'),
+  '# Clean no-op sitecustomize for isolated benchmark tool subprocesses.\n',
+);
+
 const contextWindow = Number(process.env.SPARK_CONTEXT_WINDOW || '32768');
 const outputTokenLimit = Number(process.env.SPARK_OUTPUT_LIMIT || '4096');
 const wallMs = Number(process.env.SPARK_WALL_MS || '240000');
 const steps = Number(process.env.SPARK_MAX_STEPS || '35');
 const tokens = Number(process.env.SPARK_MAX_TOKENS || '600000');
+const temperature = Number(process.env.SPARK_TEMPERATURE ?? '0.6');
+const topP = Number(process.env.SPARK_TOP_P ?? '0.95');
+const topK = Number(process.env.SPARK_TOP_K ?? '20');
+const presencePenalty = Number(process.env.SPARK_PRESENCE_PENALTY ?? '0.5');
 
 const settings = {
   model: {
@@ -23,10 +40,10 @@ const settings = {
     contextWindow,
     outputTokenLimit,
     sampling: {
-      temperature: 0.6,
-      topP: 0.95,
-      topK: 20,
-      presencePenalty: 0.5,
+      temperature,
+      topP,
+      topK,
+      presencePenalty,
     },
   },
   toolMode: 'full',
@@ -53,6 +70,16 @@ console.warn = (...args) => {
 };
 
 const engine = await SparkACEHarness.open({ dataDir, resourcesDir: process.env.SPARK_RESOURCES });
+// Forward clean-site isolation through engine.python.environment(), since core childEnvironment()
+// only propagates explicitly listed keys + runtimeEnvironment into kernel/bash tool subprocesses.
+if (engine.python && typeof engine.python.environment === 'function') {
+  const origPythonEnv = engine.python.environment.bind(engine.python);
+  engine.python.environment = () => ({
+    ...origPythonEnv(),
+    PYTHONNOUSERSITE: '1',
+    PYTHONPATH: cleanSiteDir,
+  });
+}
 try {
   const { id: conversationId } = await engine.createConversation({ workspace });
   let status = 'failure';

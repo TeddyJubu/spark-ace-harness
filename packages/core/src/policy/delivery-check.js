@@ -86,7 +86,10 @@ export function deliverableText(file) {
 // Only deterministic character limits ("不超过 330 字", "under 100 字", "within 500 chars") are parsed;
 // English word limits ("within 400 words") are intentionally excluded.
 const CHAR_LIMIT = /(?:不(?:得)?超(?:过)?|不(?:得)?多(?:于)?|限|最多|至多|within|max(?:imum)?|under|no more than|at most)\s*(\d{2,5})\s*(?:(?:个)?字|chars?|characters?)|(\d{2,5})\s*(?:个)?字(?:以内|以下|之内)/i
-const DELIVERABLE_NAME = /(?:[\w\u4e00-\u9fff.-]+[/\\])*[\w\u4e00-\u9fff.-]+\.(?:docx|md|txt)(?![a-z0-9])/gi
+const CHAR_LIMIT_GLOBAL = new RegExp(CHAR_LIMIT.source, 'gi')
+const DELIVERABLE_NAME = /(?:[\w\u4e00-\u9fff.-]+[/\\])*(?:[a-z0-9][\w.-]*|[\u4e00-\u9fff][\w\u4e00-\u9fff.-]*)\.(?:docx|md|txt)(?![a-z0-9])/gi
+const CLAUSE_PUNCTUATION = /[。！？!?；;\n，,]+|\.(?=\s|$)/g
+const CLAUSE_CONJUNCTION = /\b(?:and|while|whereas|but)\b|(?:以及|同时|另外|并且|而且|但是|而|且)/gi
 // If a clause names a section or subpart outside a matched filename (for example
 // "Keep the 摘要 in report.docx under 100 字"), do not enforce that limit against the whole file
 // while section extraction is unavailable.
@@ -95,10 +98,135 @@ const WHOLE_FILE_SCOPE = /(?:全文|整篇|整份|整个(?:文件|文档|报告|
 
 export const characterCount = text => (String(text || '').match(/\S/gu) || []).length
 
+const escapeRegex = text => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+const overlapsAny = (start, end, spans) => spans.some(span => start < span.end && end > span.start)
+
+function findDeliverableMatches(text, knownNames = []) {
+  const matches = []
+  if (knownNames.length) {
+    const pattern = new RegExp(`(?:[\\w.-]+[/\\\\])*(?:${knownNames.map(escapeRegex).join('|')})(?![a-z0-9])`, 'gi')
+    for (const match of text.matchAll(pattern)) {
+      const start = match.index, end = start + match[0].length
+      const blockedBefore = /[\u4e00-\u9fff]/.test(match[0][0]) ? /[\w\u4e00-\u9fff._-]/ : /[a-z0-9._-]/i
+      if (start > 0 && blockedBefore.test(text[start - 1])) continue
+      if (overlapsAny(start, end, matches)) continue
+      matches.push({ start, end, text: match[0], key: path.basename(match[0]).toLowerCase() })
+    }
+  }
+  for (const match of text.matchAll(DELIVERABLE_NAME)) {
+    const start = match.index, end = start + match[0].length
+    if (overlapsAny(start, end, matches)) continue
+    matches.push({ start, end, text: match[0], key: path.basename(match[0]).toLowerCase() })
+  }
+  return matches.sort((a, b) => a.start - b.start)
+}
+
+function findCharLimitMatches(text) {
+  const results = []
+  for (const match of text.matchAll(CHAR_LIMIT_GLOBAL)) {
+    const limit = Number(match[1] || match[2])
+    if (Number.isFinite(limit) && limit > 0) results.push({ start: match.index, end: match.index + match[0].length, limit })
+  }
+  return results
+}
+
+function splitOutsideDeliverables(text, separator, knownNames) {
+  const deliverables = findDeliverableMatches(text, knownNames)
+  const parts = []
+  let last = 0
+  for (const match of text.matchAll(separator)) {
+    const start = match.index, end = start + match[0].length
+    if (overlapsAny(start, end, deliverables)) continue
+    parts.push(text.slice(last, start))
+    last = end
+  }
+  parts.push(text.slice(last))
+  return parts
+}
+
+function splitConjunctionClauses(clause, knownNames) {
+  const deliverables = findDeliverableMatches(clause, knownNames)
+  for (const match of clause.matchAll(CLAUSE_CONJUNCTION)) {
+    const start = match.index, end = start + match[0].length
+    if (overlapsAny(start, end, deliverables)) continue
+    const left = clause.slice(0, start), right = clause.slice(end)
+    const leftLimits = findCharLimitMatches(left), rightLimits = findCharLimitMatches(right)
+    const leftFiles = findDeliverableMatches(left, knownNames), rightFiles = findDeliverableMatches(right, knownNames)
+    const rightHasScopedLimit = rightLimits.length > 0 && (SECTION_SCOPE.test(right) || WHOLE_FILE_SCOPE.test(right))
+    const shouldSplit = (leftLimits.length > 0 && (rightFiles.length > 0 || rightHasScopedLimit))
+      || (leftFiles.length > 0 && rightFiles.length > 0 && rightLimits.length > 0)
+    if (shouldSplit) return [...splitConjunctionClauses(left, knownNames), ...splitConjunctionClauses(right, knownNames)]
+  }
+  return [clause]
+}
+
+function bindClauseLimits(clause, files, byName, knownNames, limits) {
+  const limitMatches = findCharLimitMatches(clause)
+  if (!limitMatches.length) return
+  const fileMatches = findDeliverableMatches(clause, knownNames)
+  const record = (file, limit) => {
+    if (file && (!limits.has(file) || limit < limits.get(file))) limits.set(file, limit)
+  }
+
+  if (!fileMatches.length) {
+    if (files.length === 1 && !SECTION_SCOPE.test(clause) && WHOLE_FILE_SCOPE.test(clause)) {
+      record(files[0], Math.min(...limitMatches.map(item => item.limit)))
+    }
+    return
+  }
+
+  if (fileMatches.length === 1) {
+    const target = fileMatches[0]
+    const scopeText = `${clause.slice(0, target.start)} ${clause.slice(target.end)}`
+    if (SECTION_SCOPE.test(scopeText)) return
+    record(byName.get(target.key), Math.min(...limitMatches.map(item => item.limit)))
+    return
+  }
+
+  // Multiple filenames remain in the same clause (for example space-separated pairs or a source
+  // file named alongside a constrained deliverable). Pair each limit strictly with its own
+  // adjacent filename and check section scope only on that pair's local segment.
+  const tokens = [
+    ...fileMatches.map(item => ({ kind: 'file', ...item })),
+    ...limitMatches.map(item => ({ kind: 'limit', ...item })),
+  ].sort((a, b) => a.start - b.start)
+
+  const usedFiles = new Set()
+  for (let i = 0; i < tokens.length; i++) {
+    const token = tokens[i]
+    if (token.kind !== 'limit') continue
+    const prev = i > 0 && tokens[i - 1].kind === 'file' ? tokens[i - 1] : null
+    const next = i + 1 < tokens.length && tokens[i + 1].kind === 'file' ? tokens[i + 1] : null
+    const nextHasOwnLimit = next && i + 2 < tokens.length && tokens[i + 2].kind === 'limit'
+
+    let chosen = null
+    if (prev && next) {
+      if (!usedFiles.has(prev) && (nextHasOwnLimit || usedFiles.has(next))) chosen = prev
+      else if (usedFiles.has(prev) && !usedFiles.has(next)) chosen = next
+      else chosen = (token.start - prev.end) <= (next.start - token.end) ? prev : next
+    } else if (prev && !usedFiles.has(prev)) {
+      chosen = prev
+    } else if (next && !usedFiles.has(next)) {
+      chosen = next
+    }
+    if (!chosen) continue
+    usedFiles.add(chosen)
+
+    const pairFirst = chosen === prev ? i - 1 : i
+    const pairLast = chosen === next ? i + 1 : i
+    const segStart = pairFirst > 0 ? tokens[pairFirst - 1].end : 0
+    const segEnd = pairLast + 1 < tokens.length ? tokens[pairLast + 1].start : clause.length
+    const scopeText = `${clause.slice(segStart, chosen.start)} ${clause.slice(chosen.end, segEnd)}`
+    if (SECTION_SCOPE.test(scopeText)) continue
+    record(byName.get(chosen.key), token.limit)
+  }
+}
+
 /**
  * Extracts whole-file character limits from `prompt` for the published text `files`.
  * Only explicitly whole-file scoped limits are bound:
- *  - a clause naming a deliverable file with no section/subpart qualifier outside that filename, or
+ *  - a limit paired with its own target deliverable filename with no section/subpart qualifier
+ *    outside that filename, or
  *  - an explicit whole-file qualifier ("全文", "whole document", etc.) when exactly one text file exists.
  * Section-scoped limits (e.g. "Keep the 摘要 in report.docx under 100 字") and unscoped limits are skipped.
  */
@@ -106,24 +234,11 @@ export function scopedWholeFileCharacterLimits(prompt, files) {
   const limits = new Map()
   if (typeof prompt !== 'string' || !prompt || !Array.isArray(files) || !files.length) return limits
   const byName = new Map(files.map(file => [path.basename(file).toLowerCase(), file]))
-  for (const clause of prompt.split(/[。！？!?；;\n，,]+/)) {
-    const match = CHAR_LIMIT.exec(clause)
-    if (!match) continue
-    const limit = Number(match[1] || match[2])
-    if (!Number.isFinite(limit) || limit <= 0) continue
-    const mentioned = [...clause.matchAll(DELIVERABLE_NAME)]
-    const scopeText = mentioned.reduce((text, item) => text.replace(item[0], ' '), clause)
-    if (SECTION_SCOPE.test(scopeText)) continue
-    const targets = new Set()
-    if (mentioned.length) {
-      for (const item of mentioned) {
-        const resolved = byName.get(path.basename(item[0]).toLowerCase())
-        if (resolved) targets.add(resolved)
-      }
-    } else if (files.length === 1 && WHOLE_FILE_SCOPE.test(scopeText)) {
-      targets.add(files[0])
+  const knownNames = [...byName.keys()].sort((a, b) => b.length - a.length)
+  for (const sentence of splitOutsideDeliverables(prompt, CLAUSE_PUNCTUATION, knownNames)) {
+    for (const clause of splitConjunctionClauses(sentence, knownNames)) {
+      bindClauseLimits(clause, files, byName, knownNames, limits)
     }
-    for (const file of targets) if (!limits.has(file) || limit < limits.get(file)) limits.set(file, limit)
   }
   return limits
 }

@@ -87,3 +87,138 @@ test('explicitly scoped whole-file limits are enforced only on their target deli
   })
   assert.equal(okVerdict, undefined, 'section limit of 30 must not override whole-file limit of 150')
 })
+
+test('multi-file prompts bind each character limit strictly to its own filename', async t => {
+  const prompt = 'Keep report.txt under 100 chars and notes.txt under 200 chars'
+  const limits = scopedWholeFileCharacterLimits(prompt, ['/tmp/report.txt', '/tmp/notes.txt'])
+  assert.equal(limits.size, 2)
+  assert.equal(limits.get('/tmp/report.txt'), 100)
+  assert.equal(limits.get('/tmp/notes.txt'), 200)
+
+  // End-to-end gate: report.txt < 100 and 100 < notes.txt < 200 must pass without rewrite.
+  const passVerdict = await runGate(t, {
+    prompt,
+    files: { 'report.txt': 'r'.repeat(80), 'notes.txt': 'n'.repeat(150) },
+  })
+  assert.equal(passVerdict, undefined, 'valid notes.txt between 100 and 200 chars must not be rejected')
+
+  // report.txt > 100 triggers rewrite only for report.txt.
+  const reportOver = await runGate(t, {
+    prompt,
+    files: { 'report.txt': 'r'.repeat(120), 'notes.txt': 'n'.repeat(150) },
+  })
+  assert.ok(reportOver?.continue, 'report.txt over 100 chars must trigger delivery gate')
+  assert.match(reportOver.entries[0].content, /report\.txt/)
+  assert.doesNotMatch(reportOver.entries[0].content, /notes\.txt/)
+
+  // notes.txt > 200 triggers rewrite only for notes.txt with its own 200-char limit.
+  const notesOver = await runGate(t, {
+    prompt,
+    files: { 'report.txt': 'r'.repeat(80), 'notes.txt': 'n'.repeat(220) },
+  })
+  assert.ok(notesOver?.continue, 'notes.txt over 200 chars must trigger delivery gate')
+  assert.match(notesOver.entries[0].content, /notes\.txt.*limit of 200/)
+  assert.doesNotMatch(notesOver.entries[0].content, /report\.txt/)
+})
+
+test('multi-file phrasing variants, unconstrained siblings, and strictest-limit precedence', async t => {
+  const pair = ['/tmp/report.txt', '/tmp/notes.txt']
+
+  // Punctuation and separate sentences.
+  for (const prompt of [
+    'Keep report.txt under 100 chars; notes.txt under 200 chars',
+    'Keep report.txt under 100 chars, notes.txt under 200 chars',
+    'Keep report.txt under 100 chars. Keep notes.txt under 200 chars.',
+    'Keep notes.txt under 200 chars and report.txt under 100 chars',
+    'Keep under 100 chars for report.txt and under 200 chars for notes.txt',
+    'Keep report.txt under 100 chars and under 200 chars for notes.txt',
+    'report.txt 不超过100字，notes.txt 不超过200字',
+    'report.txt 不超过100字并且notes.txt 不超过200字',
+    'report.txt 不超过100字 notes.txt 不超过200字',
+  ]) {
+    const limits = scopedWholeFileCharacterLimits(prompt, pair)
+    assert.equal(limits.get('/tmp/report.txt'), 100, `report.txt limit for: ${prompt}`)
+    assert.equal(limits.get('/tmp/notes.txt'), 200, `notes.txt limit for: ${prompt}`)
+    assert.equal(limits.size, 2, `size for: ${prompt}`)
+  }
+
+  // End-to-end Chinese multi-file gate pass.
+  const zhPass = await runGate(t, {
+    prompt: 'report.txt 不超过100字，notes.txt 不超过200字',
+    files: { 'report.txt': '报'.repeat(80), 'notes.txt': '注'.repeat(150) },
+  })
+  assert.equal(zhPass, undefined)
+
+  // Unmentioned sibling and file mentioned without its own limit do not inherit another file's limit.
+  const withExtra = scopedWholeFileCharacterLimits(
+    'Keep report.txt under 100 chars and notes.txt under 200 chars',
+    ['/tmp/report.txt', '/tmp/notes.txt', '/tmp/extra.txt'],
+  )
+  assert.equal(withExtra.size, 2)
+  assert.equal(withExtra.has('/tmp/extra.txt'), false)
+
+  const leftUnconstrained = scopedWholeFileCharacterLimits('Write report.txt and keep notes.txt under 200 chars', pair)
+  assert.equal(leftUnconstrained.size, 1)
+  assert.equal(leftUnconstrained.get('/tmp/notes.txt'), 200)
+
+  const rightUnconstrained = scopedWholeFileCharacterLimits('Keep report.txt under 100 chars and generate notes.txt', pair)
+  assert.equal(rightUnconstrained.size, 1)
+  assert.equal(rightUnconstrained.get('/tmp/report.txt'), 100)
+
+  const sourceUnconstrained = scopedWholeFileCharacterLimits(
+    'From source.txt write report.txt under 100 chars',
+    ['/tmp/source.txt', '/tmp/report.txt'],
+  )
+  assert.equal(sourceUnconstrained.size, 1)
+  assert.equal(sourceUnconstrained.get('/tmp/report.txt'), 100)
+
+  const unconstrainedGate = await runGate(t, {
+    prompt: 'Write report.txt and keep notes.txt under 200 chars',
+    files: { 'report.txt': 'r'.repeat(250), 'notes.txt': 'n'.repeat(150) },
+  })
+  assert.equal(unconstrainedGate, undefined, 'file mentioned without a limit must not inherit sibling limit')
+
+  // Multiple explicit limits on the same filename keep the strictest (smallest) limit.
+  assert.equal(
+    scopedWholeFileCharacterLimits('Keep report.txt under 200 chars and keep report.txt under 100 chars', ['/tmp/report.txt']).get('/tmp/report.txt'),
+    100,
+  )
+  assert.equal(
+    scopedWholeFileCharacterLimits('Keep report.txt under 200 chars and under 100 chars', ['/tmp/report.txt']).get('/tmp/report.txt'),
+    100,
+  )
+
+  // Mixed section-scoped + whole-file across "and", plus hyphenated filenames containing "and"/"summary".
+  const mixedAnd = scopedWholeFileCharacterLimits(
+    'Keep the 摘要 in report.docx under 100 字 and keep notes.txt under 200 字',
+    ['/tmp/report.docx', '/tmp/notes.txt'],
+  )
+  assert.equal(mixedAnd.size, 1)
+  assert.equal(mixedAnd.get('/tmp/notes.txt'), 200)
+
+  assert.equal(
+    scopedWholeFileCharacterLimits('Keep report.txt under 150 chars and the summary under 50 chars', ['/tmp/report.txt']).get('/tmp/report.txt'),
+    150,
+  )
+  assert.equal(
+    scopedWholeFileCharacterLimits('Keep the 摘要 and key points of report.docx under 100 字', ['/tmp/report.docx']).size,
+    0,
+  )
+  assert.equal(
+    scopedWholeFileCharacterLimits('Keep notes-and-summary.txt under 100 chars', ['/tmp/notes-and-summary.txt']).get('/tmp/notes-and-summary.txt'),
+    100,
+  )
+  // A longer filename ending with a published basename must not falsely bind the published file.
+  assert.equal(
+    scopedWholeFileCharacterLimits('Keep my-report.txt under 100 chars', ['/tmp/report.txt']).size,
+    0,
+  )
+  assert.equal(
+    scopedWholeFileCharacterLimits('Keep 总摘要.docx under 100 字', ['/tmp/摘要.docx']).size,
+    0,
+  )
+  assert.equal(
+    scopedWholeFileCharacterLimits('请将report.txt控制在100字以内', ['/tmp/report.txt']).get('/tmp/report.txt'),
+    100,
+  )
+})

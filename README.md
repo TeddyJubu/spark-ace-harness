@@ -258,6 +258,8 @@ Engineering specifications, capability packages, threshold rationale, and benchm
 
 We welcome developers and community teams to build SparkACEHarness together—whether by reporting issues, improving guardrails and runtimes, authoring domain Skills, or sharing edge-cloud workflows to advance on-device agent engineering into real-world adoption.
 
+Open the [community case guide](cases/README.md) to share a reproducible local workflow or propose a HER Hack-Astron challenge.
+
 <table width="100%">
   <tr>
     <td width="50%" valign="top">

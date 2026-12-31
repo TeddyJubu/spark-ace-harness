@@ -268,6 +268,7 @@ pnpm web
     <td width="50%" valign="top">
       <h4>社区规范与交流渠道</h4>
       <p>参与前请查阅 <a href="CONTRIBUTING.md">贡献指南</a>、<a href="CODE_OF_CONDUCT.md">行为准则</a> 与 <a href="https://github.com/XHToken/community/blob/main/CLA.md">CLA</a>；安全问题请按 <a href="SECURITY.md">SECURITY.md</a> 私下报告。</p>
+      <p>分享可复现的端侧工作流或提出 HER Hack-Astron 悬赏赛题，请查看 <a href="cases/README.md#案例收录与悬赏">案例与悬赏指南</a>。</p>
       <p><a href="https://github.com/XHToken/community/discussions">Discussions</a> · <a href="https://discord.gg/kTDE2Hg8aw">Discord</a> · <a href="https://join.slack.com/t/tokenspark/shared_invite/zt-432qf8l2f-5~dLyXv8uETr0P0UuC07nw">Slack</a> · <a href="https://www.zhihu.com/people/zhiikz7qh7m">知乎</a> · <a href="https://github.com/XHToken/community/blob/main/docs/images/xhtoken-wechat.jpg">微信群</a></p>
     </td>
   </tr>

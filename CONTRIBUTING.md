@@ -6,6 +6,10 @@ SparkACEHarness is a harness for small on-device models. Changes should serve a 
 
 This project participates in the [XHToken community](https://github.com/XHToken/community). Contributions follow the [Code of Conduct](CODE_OF_CONDUCT.md). XHToken requires each contributor to sign its [Contributor License Agreement](https://github.com/XHToken/community/blob/main/CLA.md). Contact the [community maintainers](https://github.com/XHToken/community#contact) to complete that process before your contribution is merged.
 
+## Community cases and challenges
+
+Share a reproducible local workflow through the [case guide](cases/README.md). The guide also covers how to propose a HER Hack-Astron bounty and how maintainers review an entry for the case gallery.
+
 ## Development
 
 Use Node.js 24.11+ and pnpm 11.5.2. `pnpm-lock.yaml` is the lockfile used by development and CI; `pnpm-workspace.yaml` applies the kernel patch in `patches/`.

@@ -24,7 +24,11 @@ async function tempDir(t) {
 }
 
 async function preparedEngine(t, modelServer) {
-  const dir = await tempDir(t)
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'run-limits-'))
+  let engine = null
+  t.after(async () => {
+    try { await engine?.close().catch(() => {}) } finally { await fs.rm(dir, { recursive: true, force: true }) }
+  })
   const resourcesDir = path.join(dir, 'resources')
   const binDir = path.join(resourcesDir, 'bin', `${process.platform}-${process.arch}`)
   await fs.mkdir(binDir, { recursive: true })
@@ -44,7 +48,8 @@ async function preparedEngine(t, modelServer) {
     model: { source: 'custom', baseUrl: `${modelServer.url}/v1`, modelId: 'mock', contextWindow: 131072, outputTokenLimit: 4096 },
     toolMode: 'full', workspace, disabledSkills: [],
   }))
-  return SparkACEHarness.open({ dataDir, resourcesDir })
+  engine = await SparkACEHarness.open({ dataDir, resourcesDir })
+  return engine
 }
 
 function sendSse(res, chunks) {

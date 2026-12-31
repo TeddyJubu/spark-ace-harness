@@ -38,6 +38,9 @@ jobs:
       - name: Verify OfficeBench archive integrity
         run: python3 benchmarks/officebench/scripts/prepare.py verify
 
+      - name: Validate community cases
+        run: python3 scripts/validate_cases.py --self-test
+
       - name: Verify runtime manifest pins
         run: |
           jq -e '.release.repository == "XHToken/spark-ace-harness" and .targets["win32-x64"].sourceArchive.repository == "XHToken/spark-ace-harness"' resources/local-model/runtime.json > /dev/null

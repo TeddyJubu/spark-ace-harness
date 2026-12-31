@@ -1,0 +1,31 @@
+name: HER Hack-Astron challenge proposal
+description: Propose a local SparkACEHarness task for a future community bounty.
+title: "[HER Hack-Astron proposal] "
+labels: ["HER Hack-Astron"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Maintainers confirm the challenge number, schedule, judging criteria and prizes before opening entries.
+        To enter an open challenge, follow its published instructions.
+  - type: textarea
+    id: task
+    attributes:
+      label: User and task
+      description: Who needs the result, what should the local Spark model do, and what should SparkACEHarness deliver?
+    validations:
+      required: true
+  - type: textarea
+    id: evidence
+    attributes:
+      label: Reproduction and acceptance
+      description: Specify compatible models and runtimes, eligible data, the demo and artifacts, checks reviewers can repeat, and failure cases to capture.
+    validations:
+      required: true
+  - type: textarea
+    id: participation
+    attributes:
+      label: Participation and judging
+      description: Propose a UTC schedule, registration steps, eligibility, judging criteria and any sponsor-approved rewards. Keep payout and personal details private.
+    validations:
+      required: true

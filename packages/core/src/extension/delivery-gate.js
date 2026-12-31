@@ -10,8 +10,35 @@ import { workspaceFiles } from '../policy/task-coach.js'
 export const DELIVERY_GATE_TYPE = 'sparkaceharness-delivery-check'
 const MAX_CORRECTIONS = 2
 const ARTIFACT_TOOL = 'artifact'
-const SOURCE_TOOLS = new Set(['read', 'skills_op_edge_evidence_read', 'skills_op_edge_tables_inspect', 'skills_op_edge_tables_calculate'])
+const SOURCE_TOOLS = new Set([
+  'read',
+  'skills_op_edge_evidence_read',
+  'skills_op_edge_tables_inspect',
+  'skills_op_edge_tables_calculate',
+  'skills_op_edge_workbook_view',
+  'skills_op_edge_workbook_query',
+])
+const NON_SOURCE_SKILL_TOOLS = new Set([
+  'skills_op_edge_tables_excel',
+  'skills_op_edge_word_markdown',
+  'skills_op_edge_workbook_edit',
+  'skills_op_edge_files_plan',
+  'skills_op_edge_files_apply',
+])
 const OUTPUT_PATH = /(?:^|[/\\])output[/\\]/i
+const SOURCE_ARG_KEY = /^(?:path|file|input|directory|root|.+_(?:dir|path|file))$/i
+const OUTPUT_ARG_KEY = /^(?:output(?:_.*)?|destination|dest_path|target_path)$/i
+
+function customSkillPaths(args) {
+  if (!args || typeof args !== 'object') return { sourceTargets: [], outputTargets: [] }
+  const sourceTargets = [], outputTargets = []
+  for (const [key, value] of Object.entries(args)) {
+    if (typeof value !== 'string' || !value) continue
+    if (OUTPUT_ARG_KEY.test(key)) outputTargets.push(value)
+    else if (SOURCE_ARG_KEY.test(key)) sourceTargets.push(value)
+  }
+  return { sourceTargets, outputTargets }
+}
 const FILE_RENAME_INTENT = /(?:重命名|改名|更名|整理[^，。；\n]{0,16}名称|\brename\b)/i
 const DEFER_FILE_ACTION = /(?:先不要|不要删除|等我确认|待确认|仅预览|preview\s+only|do\s+not\s+delete|wait\s+for\s+confirmation)/i
 
@@ -41,16 +68,33 @@ export function registerDeliveryGate(kernel, { cwd = () => process.cwd() } = {})
     if (event.toolName === ARTIFACT_TOOL && Array.isArray(event.args?.paths)) pendingPaths.set(event.toolCallId, event.args.paths)
     if (SOURCE_TOOLS.has(event.toolName)) {
       const target = String(event.args?.path || event.args?.file || '')
-      if (!OUTPUT_PATH.test(target)) pendingSources.set(event.toolCallId, target)
+      if (!OUTPUT_PATH.test(target)) pendingSources.set(event.toolCallId, { custom: false })
+    } else if (typeof event.toolName === 'string' && event.toolName.startsWith('skills_op_') && !NON_SOURCE_SKILL_TOOLS.has(event.toolName)) {
+      const { sourceTargets, outputTargets } = customSkillPaths(event.args)
+      const outputOnly = !sourceTargets.length && outputTargets.some(target => OUTPUT_PATH.test(target))
+      if (!outputOnly && !sourceTargets.some(target => OUTPUT_PATH.test(target))) pendingSources.set(event.toolCallId, { custom: true })
     }
   })
   kernel.on('tool_execution_end', event => {
     const paths = pendingPaths.get(event.toolCallId)
     pendingPaths.delete(event.toolCallId)
     if (paths && !event.isError) for (const file of paths) published.add(path.resolve(cwd(), file))
-    if (pendingSources.has(event.toolCallId)) {
+    const pending = pendingSources.get(event.toolCallId)
+    if (pending) {
       pendingSources.delete(event.toolCallId)
-      if (!event.isError) collectDates(resultText(event.result?.content))
+      if (!event.isError) {
+        const text = resultText(event.result?.content)
+        let isWriterArtifactResult = false
+        if (pending.custom) {
+          try {
+            const parsed = JSON.parse(text)
+            if (parsed && typeof parsed === 'object' && Array.isArray(parsed.artifacts) && parsed.artifacts.length > 0) {
+              isWriterArtifactResult = true
+            }
+          } catch { /* Non-JSON tool output is treated as source text. */ }
+        }
+        if (!isWriterArtifactResult) collectDates(text)
+      }
     }
   })
   kernel.on('agent_before_settle', event => {

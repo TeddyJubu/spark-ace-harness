@@ -124,6 +124,7 @@ function templateProblem(name, text) {
 
 const TOTAL_ROW = /^(?:总计|合计|总体|汇总|小计|total|grand\s+total|overall|sum)$/i
 const NON_ADDITIVE_HEADER = /(?:率|比|比例|百分比|占比|rate|pct|%|编号|序号|\bid\b|年|月|日|期|平均|均值|avg|单价|系数|档位|标准|阈值|上限|下限|状态|说明)/i
+const EXCEL_ERROR = /^#(?:REF!|DIV\/0!|VALUE!|NAME\?|N\/A|NUM!|NULL!)$/
 
 const xmlText = value => value
   .replace(/<[^>]+>/g, '')
@@ -226,6 +227,74 @@ export function spreadsheetArithmeticProblem(file) {
 }
 
 /**
+ * Domain-agnostic OOXML integrity checks for .xlsx deliverables (disk path or Buffer):
+ * catches formula error cells, unfilled template placeholders, and formulas missing cached <v>
+ * values when workbook calcPr does not enable fullCalcOnLoad.
+ */
+export function xlsxIntegrityProblem(file, officeBytes) {
+  if (path.extname(file).toLowerCase() !== '.xlsx') return null
+  const input = officeBytes ?? file
+  const name = path.basename(file)
+  try {
+    const parts = officeParts(input, entry => entry === 'xl/workbook.xml' || entry === 'xl/_rels/workbook.xml.rels' || entry === 'xl/sharedStrings.xml' || /^xl\/worksheets\/[^/]+\.xml$/.test(entry))
+    const workbook = strFromU8(parts['xl/workbook.xml'] || new Uint8Array())
+    const rels = strFromU8(parts['xl/_rels/workbook.xml.rels'] || new Uint8Array())
+    const shared = parseSharedStrings(parts['xl/sharedStrings.xml'] ? strFromU8(parts['xl/sharedStrings.xml']) : '')
+    const fullCalcOnLoad = /<calcPr\b[^>]*\bfullCalcOnLoad="(?:1|true)"/i.test(workbook)
+    const attribute = (tag, attr) => tag.match(new RegExp(`\\s${attr}="([^"]*)"`))?.[1]
+    const targets = Object.fromEntries((rels.match(/<Relationship\b[^>]*>/g) || []).map(tag => [attribute(tag, 'Id'), (attribute(tag, 'Target') || '').replace(/^\/?(xl\/)?/, 'xl/')]))
+
+    const errorCells = []
+    const uncachedFormulas = []
+    const placeholders = new Set()
+
+    for (const entry of shared) {
+      for (const hit of entry.match(TEMPLATE) || []) placeholders.add(hit)
+    }
+
+    for (const tag of workbook.match(/<sheet\b[^>]*>/g) || []) {
+      const sheetName = attribute(tag, 'name') || 'Sheet', id = attribute(tag, 'r:id')
+      const sheetBuf = parts[targets[id]]
+      if (!sheetBuf) continue
+      const xml = strFromU8(sheetBuf)
+      for (const rowTag of xml.match(/<row\b[\s\S]*?<\/row>/g) || []) {
+        for (const cTag of rowTag.match(/<c\b[^>]*?(?:\/>|>[\s\S]*?<\/c>)/g) || []) {
+          const ref = cTag.match(/\sr="([A-Z]+\d+)"/)?.[1] || '?'
+          const type = cTag.match(/\st="([^"]*)"/)?.[1] || ''
+          const hasFormula = /<f(?:\s|\/?>)/.test(cTag)
+          const vMatch = cTag.match(/<v(?:\s[^>]*)?>([\s\S]*?)<\/v>/)
+          let cellText = ''
+          if (type === 's') {
+            const idx = Number(vMatch?.[1])
+            cellText = Number.isInteger(idx) ? (shared[idx] ?? '') : ''
+          } else if (type === 'inlineStr') {
+            cellText = (cTag.match(/<t\b[^>]*>[\s\S]*?<\/t>/g) || []).map(xmlText).join('')
+            for (const hit of cellText.match(TEMPLATE) || []) placeholders.add(hit)
+          } else if (type === 'e') {
+            errorCells.push(`${sheetName}!${ref} (${xmlText(vMatch?.[1] || 'error')})`)
+          } else if (vMatch) {
+            cellText = xmlText(vMatch[1])
+          }
+          if (type !== 'e' && cellText && EXCEL_ERROR.test(cellText.trim())) {
+            errorCells.push(`${sheetName}!${ref} (${cellText.trim()})`)
+          }
+          if (hasFormula && !fullCalcOnLoad) {
+            const hasCached = vMatch ? (type === 'str' || vMatch[1].trim() !== '') : (type === 'str' && /<v\s*\/>/.test(cTag))
+            if (!hasCached) uncachedFormulas.push(`${sheetName}!${ref}`)
+          }
+        }
+      }
+    }
+
+    const issues = []
+    if (errorCells.length) issues.push(`${name} contains formula error cell(s) (${errorCells.slice(0, 5).join(', ')}). Fix the formulas and recalculate.`)
+    if (uncachedFormulas.length) issues.push(`${name} has ${uncachedFormulas.length} formula cell(s) missing cached <v> values without fullCalcOnLoad (${uncachedFormulas.slice(0, 5).join(', ')}). Evaluate and write cached values, or enable fullCalcOnLoad.`)
+    if (placeholders.size) issues.push(`${name} still has ${placeholders.size} unfilled placeholder(s) (${[...placeholders].slice(0, 3).join(', ')}). Compute and insert the actual values.`)
+    return issues.length ? issues.join(' ') : null
+  } catch { return null }
+}
+
+/**
  * Return null for a usable deliverable, otherwise a single diagnostic.
  * Callers preparing Office downloads can supply a Buffer and a display name
  * to run the same checks before any file is written.
@@ -255,6 +324,8 @@ export function deliverableProblem(file, officeBytes) {
         // Only a workbook with no data at all: a one-row sheet (a total, a list without findings) is valid.
         const sheets = sheetRows(input)
         if (sheets.length && sheets.every(sheet => sheet.rows <= 1)) return `Every sheet in ${name} has at most one row. Add data if it has only headers. If one row is the complete result, explain that in your reply.`
+        const integrity = xlsxIntegrityProblem(file, officeBytes)
+        if (integrity) return integrity
       }
     } else if (extension === '.pdf') {
       if (fs.readFileSync(file).subarray(0, 5).toString('latin1') !== '%PDF-') return `${name} is not a valid PDF.`

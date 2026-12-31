@@ -51,7 +51,7 @@ export const folderName = folder => folder.replace(/[\\/]+$/, '').split(/[\\/]/)
 export const useStore = create((set, get) => ({
   ready: false, connected: false, settings: null, skills: [], templates: [], models: null, conversations: [], currentId: null, open: {}, error: null,
   draftWorkspace: null, settingsTab: null, drawerOpen: false, extensions: null, sidebarCollapsed: stored('sidebar-collapsed', 'false') === 'true', theme: stored('theme', 'system'),
-  kbBuild: null, kbDistill: null, libraryMode: { enabled: false, sourceId: '' }, libraryPending: {},
+  kbBuild: null, kbDistill: null, libraryMode: { enabled: false, sourceId: '', docId: '' }, libraryPending: {}, composerDraft: null,
 
   /**
    * Subscribes to the server's events and to route changes; returns the unsubscribe function. One
@@ -163,10 +163,16 @@ export const useStore = create((set, get) => ({
     if (get().open[id].run) return api('steer', id, text)
     return api('send', id, text, files)
   },
+  setComposerDraft(text) {
+    set({ composerDraft: { text: String(text ?? ''), nonce: Date.now() + Math.random() } })
+  },
+  clearComposerDraft() {
+    set({ composerDraft: null })
+  },
   setLibraryMode(patch) {
     set(state => ({ libraryMode: { ...state.libraryMode, ...patch } }))
   },
-  async askLibraryChat(text, sourceId = '') {
+  async askLibraryChat(text, sourceId = '', docId = '') {
     let id = get().currentId
     if (!id) {
       const conversation = await api('createConversation', get().draftWorkspace)
@@ -176,9 +182,9 @@ export const useStore = create((set, get) => ({
     }
     set(state => ({ libraryPending: { ...state.libraryPending, [id]: { working: true, query: text } } }))
     try {
-      const res = await api('kbChatAsk', id, { text, sourceId })
+      const res = await api('kbChatAsk', id, { text, sourceId, docId })
       if (res.preview) {
-        set(state => ({ libraryPending: { ...state.libraryPending, [id]: { working: false, query: text, preview: res.preview } } }))
+        set(state => ({ libraryPending: { ...state.libraryPending, [id]: { working: false, query: text, sourceId, docId, preview: res.preview, error: null } } }))
         return
       }
       const open = get().open[id]
@@ -196,10 +202,12 @@ export const useStore = create((set, get) => ({
   async confirmLibraryChat(conversationId, selectedRefs, redact = true) {
     const pending = get().libraryPending[conversationId]
     if (!pending?.preview) return
-    set(state => ({ libraryPending: { ...state.libraryPending, [conversationId]: { working: true, query: pending.query } } }))
+    set(state => ({ libraryPending: { ...state.libraryPending, [conversationId]: { ...pending, working: true, error: null } } }))
     try {
       const res = await api('kbChatAsk', conversationId, {
         text: pending.query,
+        sourceId: pending.sourceId || '',
+        docId: pending.docId || '',
         token: pending.preview.token,
         selectedRefs,
         redact,
@@ -212,8 +220,14 @@ export const useStore = create((set, get) => ({
       set(state => { const next = { ...state.libraryPending }; delete next[conversationId]; return { libraryPending: next } })
       await get().refreshList()
     } catch (error) {
-      set(state => { const next = { ...state.libraryPending }; delete next[conversationId]; return { libraryPending: next } })
-      set({ error: error.message })
+      // Fail-closed: never send unredacted content, and preserve the user's query + preview so they can retry or edit.
+      set(state => ({
+        libraryPending: {
+          ...state.libraryPending,
+          [conversationId]: { ...pending, working: false, error: error.message },
+        },
+        error: error.message,
+      }))
     }
   },
   cancelLibraryChat(conversationId) {

@@ -659,5 +659,8 @@ export const messages = {
   "立即启用": "Enable now",
   "一键启用": "Enable in 1 click",
   "模型设置": "Model settings",
-  "配置模型": "Set up model"
+  "配置模型": "Set up model",
+  "编辑并重发": "Edit and resend",
+  "下载 §0": "Download §0",
+  "在下一条消息中引用": "Reference in next message"
 }

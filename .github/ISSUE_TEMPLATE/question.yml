@@ -1,0 +1,15 @@
+name: Usage question
+description: Ask for help running SparkACEHarness on your device.
+body:
+  - type: textarea
+    id: task
+    attributes:
+      label: Task and question
+      description: Describe the workflow, the step you reached, and what you need help with.
+    validations:
+      required: true
+  - type: textarea
+    id: setup
+    attributes:
+      label: Setup and what you tried
+      description: Include the Harness version, OS, hardware, model ID or format, and any relevant redacted output.

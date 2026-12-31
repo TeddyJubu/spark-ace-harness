@@ -218,7 +218,8 @@ def handle_export_docx(params):
     from docx import Document
     from docx.shared import Pt, RGBColor
 
-    title = params.get("title") or "知识库简报"
+    is_en = params.get("lang") == "en"
+    title = params.get("title") or ("Knowledge Brief" if is_en else "知识库简报")
     question = params.get("question") or ""
     answer = params.get("answer") or ""
     citations = params.get("citations") or []
@@ -230,11 +231,11 @@ def handle_export_docx(params):
 
     if question:
         p = doc.add_paragraph()
-        r = p.add_run("检索问题：")
+        r = p.add_run("Question: " if is_en else "检索问题：")
         r.bold = True
         p.add_run(question)
 
-    doc.add_heading("核心结论", level=2)
+    doc.add_heading("Key Findings" if is_en else "核心结论", level=2)
     for line in answer.splitlines():
         text = line.strip()
         if not text:
@@ -245,10 +246,10 @@ def handle_export_docx(params):
             doc.add_paragraph(text)
 
     if citations:
-        doc.add_heading("参考来源与原文依据", level=2)
+        doc.add_heading("Sources & Excerpts" if is_en else "参考来源与原文依据", level=2)
         table = doc.add_table(rows=1, cols=4)
         table.style = "Table Grid"
-        headers = ["编号", "来源文件", "定位", "原文摘录"]
+        headers = ["#", "Document", "Location", "Excerpt"] if is_en else ["编号", "来源文件", "定位", "原文摘录"]
         for idx, h in enumerate(headers):
             cell = table.rows[0].cells[idx]
             cell.text = h
@@ -272,22 +273,23 @@ def handle_export_xlsx(params):
     from openpyxl import Workbook
     from openpyxl.styles import Alignment, Font, PatternFill
 
-    title = params.get("title") or "知识库台账"
+    is_en = params.get("lang") == "en"
+    title = params.get("title") or ("Knowledge Ledger" if is_en else "知识库台账")
     question = params.get("question") or ""
     answer = params.get("answer") or ""
     citations = params.get("citations") or []
 
     wb = Workbook()
     ws_summary = wb.active
-    ws_summary.title = "结论摘要"
+    ws_summary.title = "Summary" if is_en else "结论摘要"
     header_fill = PatternFill(start_color="E8EEF7", end_color="E8EEF7", fill_type="solid")
     bold_font = Font(bold=True, size=11)
 
-    ws_summary["A1"] = "标题"
+    ws_summary["A1"] = "Title" if is_en else "标题"
     ws_summary["B1"] = title
-    ws_summary["A2"] = "问题"
+    ws_summary["A2"] = "Question" if is_en else "问题"
     ws_summary["B2"] = question
-    ws_summary["A3"] = "回答"
+    ws_summary["A3"] = "Answer" if is_en else "回答"
     ws_summary["B3"] = answer
     for row_idx in (1, 2, 3):
         ws_summary.cell(row=row_idx, column=1).font = bold_font
@@ -298,7 +300,7 @@ def handle_export_xlsx(params):
 
     table = params.get("table")
     if isinstance(table, dict) and table.get("columns") and table.get("rows"):
-        ws_stats = wb.create_sheet("逐日统计")
+        ws_stats = wb.create_sheet("Daily Metrics" if is_en else "逐日统计")
         cols = [str(c) for c in table["columns"]]
         ws_stats.append(cols)
         for col_idx in range(1, len(cols) + 1):
@@ -311,8 +313,8 @@ def handle_export_xlsx(params):
             col_letter = ws_stats.cell(row=1, column=col_idx).column_letter
             ws_stats.column_dimensions[col_letter].width = 16 if col_idx > 1 else 14
 
-    ws_refs = wb.create_sheet("原文溯源")
-    headers = ["编号", "资料来源", "文件名", "定位", "原文片段"]
+    ws_refs = wb.create_sheet("Sources" if is_en else "原文溯源")
+    headers = ["#", "Source", "File", "Location", "Excerpt"] if is_en else ["编号", "资料来源", "文件名", "定位", "原文片段"]
     ws_refs.append(headers)
     for col_idx in range(1, len(headers) + 1):
         cell = ws_refs.cell(row=1, column=col_idx)

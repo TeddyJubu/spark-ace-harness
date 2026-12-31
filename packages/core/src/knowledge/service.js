@@ -29,7 +29,7 @@ import {
   isPeriodicStatisticsQuery,
 } from './metrics.js'
 import { KnowledgeStore } from './store.js'
-import { KnowledgeSynthesizer } from './synthesizer.js'
+import { KnowledgeSynthesizer, preferEnglish } from './synthesizer.js'
 
 const MAIL_SOURCE_EXTS = new Set([...MAIL_EXTS, ...MBOX_EXTS])
 
@@ -869,18 +869,18 @@ export class KnowledgeService {
     return computeMetricStatistics(rows, query)
   }
 
-  search({ query, sourceId = '', limit = 8 }) {
+  search({ query, sourceId = '', docId = '', limit = 8 }) {
     const text = String(query || '').trim()
     if (!text) return { query: '', hits: [] }
-    return { query: text, hits: this.store.searchChunks({ query: text, sourceId, limit }) }
+    return { query: text, hits: this.store.searchChunks({ query: text, sourceId, docId, limit }) }
   }
 
   /** Direct Q&A (used in KnowledgePage or isolated chat composer). */
-  async ask({ query, sourceId = '', limit = 8, history = [] }) {
+  async ask({ query, sourceId = '', docId = '', limit = 8, history = [] }) {
     const text = String(query || '').trim()
     if (!text || text.length > 500) throw new Error('请输入 1 至 500 字的问题')
 
-    if (isPeriodicStatisticsQuery(text)) {
+    if (!docId && isPeriodicStatisticsQuery(text)) {
       const stats = this.statistics({ query: text, sourceId })
       if (stats.rows.length) {
         const answer = formatStatisticsSummary(stats)
@@ -900,11 +900,14 @@ export class KnowledgeService {
       }
     }
 
-    const hits = this.store.searchChunks({ query: text, sourceId, limit })
+    const hits = this.store.searchChunks({ query: text, sourceId, docId, limit })
     if (!hits.length) {
+      const useEn = preferEnglish(text, this.engine.settings?.())
       return {
         query: text,
-        answer: '当前已启用的知识库资料中未检索到相关内容，请尝试换个关键词或补充资料来源。',
+        answer: useEn
+          ? 'No matching excerpts were found in the enabled knowledge sources. Try different keywords or add more sources.'
+          : '当前已启用的知识库资料中未检索到相关内容，请尝试换个关键词或补充资料来源。',
         cited: false,
         hits: [],
         modelId: null,
@@ -945,8 +948,9 @@ export class KnowledgeService {
     if (token) {
       const cached = this.exports.get(token)
       if (!cached) throw new Error('导出内容已过期，请重新检索后再导出')
+      const enTitle = preferEnglish(cached.question || cached.answer, this.engine.settings?.())
       payload = {
-        title: title || `知识库简报-${cached.question.slice(0, 18)}`,
+        title: title || `${enTitle ? 'Knowledge-Brief' : '知识库简报'}-${cached.question.slice(0, 18)}`,
         question: cached.question,
         answer: cached.answer,
         citations: cached.hits,
@@ -954,6 +958,7 @@ export class KnowledgeService {
       }
     }
     if (!payload.answer) throw new Error('没有可导出的回答内容')
+    payload.lang = preferEnglish(`${payload.question} ${payload.answer}`, this.engine.settings?.()) ? 'en' : 'zh'
     const pythonExe = await this.#ensurePythonReady()
     const op = format === 'docx' ? 'export_docx' : 'export_xlsx'
     const res = await runPythonHelper(pythonExe, op, payload)
@@ -980,7 +985,7 @@ export class KnowledgeService {
     return { ...conversation, libraryTurns }
   }
 
-  async askInChat(conversationId, { text, sourceId = '', token = null, selectedRefs = null, redact = false, redactFn = null }) {
+  async askInChat(conversationId, { text, sourceId = '', docId = '', token = null, selectedRefs = null, redact = false, redactFn = null }) {
     if (this.activeChatIds.has(conversationId)) throw new Error('请等待上一条知识库问答完成')
     this.activeChatIds.add(conversationId)
     try {
@@ -995,16 +1000,18 @@ export class KnowledgeService {
         effectiveQuery = effectiveQuery || outcome.query || ''
       } else {
         const recent = history.slice(-2).map(item => ({ question: item.query, answer: item.answer }))
-        outcome = await this.ask({ query: effectiveQuery, sourceId, history: recent })
+        outcome = await this.ask({ query: effectiveQuery, sourceId, docId, history: recent })
         if (outcome.preview) return { preview: outcome.preview }
       }
 
-      const sourceName = sourceId ? (this.store.getSource(sourceId)?.name || '') : ''
+      const docTitle = docId ? (this.store.getDocumentDetail(docId)?.title || '') : ''
+      const sourceName = docTitle || (sourceId ? (this.store.getSource(sourceId)?.name || '') : '')
       const turn = {
         id: randomUUID(),
         after: conversation.messages.length,
         query: effectiveQuery,
         sourceId,
+        docId,
         sourceName,
         answer: outcome.answer,
         cited: outcome.cited,

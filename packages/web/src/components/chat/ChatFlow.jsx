@@ -50,7 +50,14 @@ function MessageActions({ text, time, side, className, extra }) {
 const basename = path => path.split(/[\\/]/).pop()
 
 function UserMessage({ message }) {
+  const t = useTranslation()
+  const { setComposerDraft } = useStore.getState()
   const text = message.parts[0].text
+  const editBtn = text ? (
+    <button type="button" className={actionsCss.action} aria-label={t("编辑并重发")} title={t("编辑并重发")} onClick={() => setComposerDraft(text)}>
+      <Icon name="edit-outline" />
+    </button>
+  ) : null
   return (
     <div className={item.userRow}>
       <div className={item.userStack}>
@@ -69,7 +76,7 @@ function UserMessage({ message }) {
         )}
         {text && <div className={bubble.bubble} data-message-bubble="">{text}</div>}
       </div>
-      <MessageActions text={text} time={message.createdAt} side="start" />
+      <MessageActions text={text} time={message.createdAt} side="start" extra={editBtn} />
     </div>
   )
 }
@@ -159,14 +166,15 @@ const ToolRow = memo(function ToolRow({ part }) {
 
 const resolvePath = (file, workspace) => (file.startsWith('/') || /^[A-Z]:/i.test(file) ? file : `${workspace.replace(/[\\/]$/, '')}/${file}`)
 
-function DeliverableCards({ paths, workspace }) {
+function DeliverableCards({ paths, workspace, conversationId }) {
   const t = useTranslation()
-  const { api, guard } = useStore.getState()
+  const { api, guard, setComposerDraft } = useStore.getState()
   return (
     <div className={deliverables.root}>
       <div className={deliverables.presented} data-single={paths.length === 1 || undefined}>
         {paths.map(file => {
           const full = resolvePath(file, workspace)
+          const downloadHref = conversationId ? `/api/conversations/${encodeURIComponent(conversationId)}/artifact?path=${encodeURIComponent(file)}` : null
           return (
             <div key={file} className={deliverables.file}>
               <button type="button" className={deliverables.cardPreview} title={full} aria-label={t("打开 §0", basename(file))} onClick={() => guard(() => api('openPath', full))} />
@@ -176,6 +184,17 @@ function DeliverableCards({ paths, workspace }) {
                   <span className={deliverables.fileName}>{basename(file)}</span>
                   <span className={deliverables.description}><span className={deliverables.secondaryText}>{fileExtension(file).toUpperCase()}</span><span className={deliverables.previewHint}>{t("点击打开")}</span></span>
                 </div>
+                <span className={deliverables.actions}>
+                  {downloadHref && (
+                    <a href={downloadHref} download={basename(file)} className={actionsCss.action} aria-label={t("下载 §0", basename(file))} title={t("下载 §0", basename(file))} onClick={e => e.stopPropagation()}>
+                      <Icon name="download-outline" />
+                    </a>
+                  )}
+                  <button type="button" className={actionsCss.action} aria-label={t("在下一条消息中引用")} title={t("在下一条消息中引用")}
+                    onClick={e => { e.stopPropagation(); setComposerDraft(`@${file} `) }}>
+                    <Icon name="paperclip-outline" />
+                  </button>
+                </span>
               </div>
             </div>
           )
@@ -235,7 +254,7 @@ function assistantItems(message) {
 }
 
 /** The tail closing a finished turn: every file it delivered, then copy for its last reply and the turn's token usage. */
-function turnTail(turn, workspace, t) {
+function turnTail(turn, workspace, conversationId, t) {
   const delivered = turn.flatMap(message => message.parts.filter(part => part.type === 'tool' && part.name === 'artifact' && part.status === 'completed').flatMap(part => parse(part.input)?.paths ?? []))
   const replies = turn.map(message => message.parts.filter(part => part.type === 'text').map(part => part.text).join('\n\n')).filter(Boolean)
   const text = replies.at(-1) ?? ''
@@ -245,14 +264,14 @@ function turnTail(turn, workspace, t) {
   const usage = input + output > 0 && <span className={actionsCss.timeEnd}>{t("输入 §0 · 输出 §1 tokens", input.toLocaleString(), output.toLocaleString())}</span>
   return [{ kind: 'turn-tail', key: `${turn.at(-1).id}:tail`, node: (
     <div className={tail.root}>
-      {delivered.length > 0 && <DeliverableCards paths={delivered} workspace={workspace} />}
+      {delivered.length > 0 && <DeliverableCards paths={delivered} workspace={workspace} conversationId={conversationId} />}
       {text && <MessageActions text={text} side="end" className={tail.actions} extra={usage} />}
     </div>
   ) }]
 }
 
 /** Flow items for the transcript: user rows, then each turn's assistant steps and tool rows, closed by its tail once the turn ended. */
-function flowItems(messages, libraryTurns, workspace, running, t) {
+function flowItems(messages, libraryTurns, workspace, conversationId, running, t) {
   const items = []
   let turn = []
   const byPos = new Map()
@@ -266,7 +285,7 @@ function flowItems(messages, libraryTurns, workspace, running, t) {
       items.push({ kind: 'library', key: `kb:${lt.id}`, node: <LibraryTurn turn={lt} /> })
     }
   }
-  const close = () => { if (turn.length) items.push(...turnTail(turn, workspace, t)); turn = [] }
+  const close = () => { if (turn.length) items.push(...turnTail(turn, workspace, conversationId, t)); turn = [] }
   emitLibraryAt(0)
   for (let i = 0; i < messages.length; i++) {
     const message = messages[i]
@@ -323,7 +342,7 @@ export function ChatFlow({ conversation }) {
   const { id, messages, libraryTurns, run, error, workspace } = conversation
   const kbPending = useStore(state => state.libraryPending[id])
   const running = Boolean(run)
-  const flow = useMemo(() => flowItems(messages, libraryTurns, workspace, running, t), [messages, libraryTurns, workspace, running, t])
+  const flow = useMemo(() => flowItems(messages, libraryTurns, workspace, id, running, t), [messages, libraryTurns, workspace, id, running, t])
   return (
     <div className={chat.frame}>
       <div className={chat.root}>

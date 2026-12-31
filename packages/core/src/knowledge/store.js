@@ -679,7 +679,7 @@ export class KnowledgeStore {
     this.db.prepare('DELETE FROM topics WHERE id = ?').run(topicId)
   }
 
-  searchChunks({ query, sourceId = '', limit = 8 }) {
+  searchChunks({ query, sourceId = '', docId = '', limit = 8 }) {
     const { terms, ftsQuery } = buildFtsQuery(query)
     if (!ftsQuery) return []
     const rows = this.db.prepare(`
@@ -693,9 +693,10 @@ export class KnowledgeStore {
       WHERE chunks_fts MATCH ?
         AND s.enabled = 1
         AND (? = '' OR c.source_id = ?)
+        AND (? = '' OR c.doc_id = ?)
       ORDER BY rank ASC
       LIMIT ?
-    `).all(ftsQuery, sourceId, sourceId, Math.max(limit * 3, 24))
+    `).all(ftsQuery, sourceId, sourceId, docId, docId, Math.max(limit * 3, 24))
 
     // Re-score lightly by distinct query term coverage so multi-aspect questions surface diverse hits
     const scored = rows.map(row => {
@@ -708,12 +709,13 @@ export class KnowledgeStore {
     })
     scored.sort((a, b) => b.score - a.score)
 
-    // Cap per-document dominance to max 3 chunks so multi-document synthesis stays balanced
+    // Cap per-document dominance to max 3 chunks when searching across multiple docs; allow full limit for a single chosen doc
+    const perDocCap = docId ? limit : 3
     const perDoc = new Map()
     const picked = []
     for (const item of scored) {
       const count = perDoc.get(item.row.doc_id) || 0
-      if (count >= 3) continue
+      if (count >= perDocCap) continue
       perDoc.set(item.row.doc_id, count + 1)
       picked.push({
         ref: String(item.row.chunk_id),

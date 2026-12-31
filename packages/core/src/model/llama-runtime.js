@@ -16,12 +16,33 @@ export class LlamaRuntime {
     Object.assign(this, { directory, root, pin, spawnImpl, fetchImpl, onChange })
     this.current = null
   }
+  #missingManifestError(manifestPath, cause) {
+    if (cause?.code !== 'ENOENT') return cause
+    const target = `${process.platform}-${process.arch}`
+    const published = Object.keys(this.pin?.targets || {}).join(', ')
+    if (!this.pin?.targets?.[target]) {
+      return new Error(`当前平台（${target}）暂无预编译本地推理运行时（已发布平台：${published || 'macOS ARM64 / Windows x64'}）。请改用已发布平台、按 docs/RELEASING.md 本地构建，或在「设置 → 模型」接入 OpenAI 兼容服务`)
+    }
+    return new Error(`缺少本地推理运行时清单（${manifestPath}），请先运行 pnpm runtime:fetch 或重新安装 SparkACEHarness`)
+  }
   async revision() {
-    const stat = await fs.stat(path.join(this.directory, 'runtime-manifest.json'), { bigint: true })
-    return `${stat.ino}:${stat.mtimeNs}:${stat.size}`
+    const manifestPath = path.join(this.directory, 'runtime-manifest.json')
+    try {
+      const stat = await fs.stat(manifestPath, { bigint: true })
+      return `${stat.ino}:${stat.mtimeNs}:${stat.size}`
+    } catch (error) {
+      throw this.#missingManifestError(manifestPath, error)
+    }
   }
   async executable() {
-    const manifest = JSON.parse(await fs.readFile(path.join(this.directory, 'runtime-manifest.json'), 'utf8'))
+    const manifestPath = path.join(this.directory, 'runtime-manifest.json')
+    let raw
+    try {
+      raw = await fs.readFile(manifestPath, 'utf8')
+    } catch (error) {
+      throw this.#missingManifestError(manifestPath, error)
+    }
+    const manifest = JSON.parse(raw)
     const pinned = this.pin.targets[`${process.platform}-${process.arch}`]
     const current = manifest.commit === (pinned?.commit || this.pin.commit) && manifest.repository === (pinned?.repository || this.pin.repository)
     const legacy = (manifest.commit === this.pin.commit && manifest.repository === this.pin.repository) ||

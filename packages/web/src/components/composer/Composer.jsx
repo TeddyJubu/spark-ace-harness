@@ -1,5 +1,5 @@
 import { useLanguage, useTranslation } from '../../i18n.js'
-import { useId, useLayoutEffect, useRef, useState } from 'react'
+import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
 import clsx from 'clsx'
 import { useStore } from '../../store.js'
 import { Icon } from '../../ui/Icon.jsx'
@@ -40,15 +40,27 @@ export function Composer({ hero, running, conversation }) {
   const t = useTranslation(), language = useLanguage()
   const [text, setText] = useState(''), [files, setFiles] = useState([]), [dragging, setDragging] = useState(false), [sending, setSending] = useState(false)
   const composing = useRef(false), input = useRef(null), area = useRef(null)
-  const { send, stop, guard, upload, setLibraryMode, askLibraryChat } = useStore.getState()
+  const { send, stop, guard, upload, setLibraryMode, askLibraryChat, clearComposerDraft } = useStore.getState()
   const templates = useStore(state => state.templates), skills = useStore(state => state.skills)
   const libraryMode = useStore(state => state.libraryMode)
+  const composerDraft = useStore(state => state.composerDraft)
   const kbWorking = useStore(state => Boolean(conversation?.id && state.libraryPending[conversation.id]?.working))
   const libraryOn = libraryMode.enabled && !running && files.length === 0
   const anchor = `--composer-${useId().replace(/[^a-zA-Z0-9]/g, '')}`
   const [active, setActive] = useState(0), [dismissed, setDismissed] = useState(null)
   const commands = dismissed === text ? [] : slashCommands({ text, templates, skills, language })
   const pick = item => { setText(`/${item.command} `); setActive(0); area.current.focus() }
+  useEffect(() => {
+    if (!composerDraft) return
+    setText(composerDraft.text)
+    clearComposerDraft()
+    requestAnimationFrame(() => {
+      const el = area.current
+      if (!el) return
+      el.focus()
+      el.setSelectionRange(el.value.length, el.value.length)
+    })
+  }, [composerDraft])
   useLayoutEffect(() => {
     const node = area.current
     node.style.height = 'auto'
@@ -67,17 +79,29 @@ export function Composer({ hero, running, conversation }) {
   const canSend = Boolean(text.trim()) && !uploading && !sending && !kbWorking
   const submit = () => {
     if (!canSend) return
-    const value = text.trim(), paths = files.map(file => file.path)
+    const rawText = text
+    const value = text.trim(), currentFiles = files, paths = files.map(file => file.path)
     const kbMatch = /^\/kb(?:\s+([\s\S]+))?$/i.exec(value)
     if (kbMatch || libraryOn) {
       const q = kbMatch ? (kbMatch[1] || '').trim() : value
       if (!q) return
       setText(''); setSending(true)
-      void guard(() => askLibraryChat(q, libraryMode.sourceId)).finally(() => setSending(false))
+      void askLibraryChat(q, libraryMode.sourceId, libraryMode.docId)
+        .catch(error => {
+          setText(cur => cur || rawText)
+          useStore.setState({ error: error.message })
+        })
+        .finally(() => setSending(false))
       return
     }
     setText(''); setFiles([]); setSending(true)
-    void guard(() => send(value, paths)).finally(() => setSending(false))
+    void send(value, paths)
+      .catch(error => {
+        setText(cur => cur || rawText)
+        setFiles(cur => (cur.length ? cur : currentFiles))
+        useStore.setState({ error: error.message })
+      })
+      .finally(() => setSending(false))
   }
   const placeholder = libraryOn
     ? (language === 'zh-CN' ? '向本地知识库提问，回答将附带原文引用；关闭开关恢复普通对话' : 'Ask your local knowledge library with citations…')
@@ -127,8 +151,8 @@ export function Composer({ hero, running, conversation }) {
               <Icon name="plus-outline" weight="medium" size={14} />
             </button>
             <input ref={input} type="file" multiple accept={ACCEPT} hidden onChange={event => { attach(event.target.files); event.target.value = '' }} />
-            <LibrarySwitch enabled={libraryOn} sourceId={libraryMode.sourceId} locked={running || kbWorking || files.length > 0}
-              onToggle={enabled => setLibraryMode({ enabled })} onSourceChange={sourceId => setLibraryMode({ sourceId })} />
+            <LibrarySwitch enabled={libraryOn} sourceId={libraryMode.sourceId} docId={libraryMode.docId} locked={running || kbWorking || files.length > 0}
+              onToggle={enabled => setLibraryMode({ enabled })} onScopeChange={({ sourceId, docId }) => setLibraryMode({ sourceId, docId })} />
             {!libraryOn && <div className={css.modes}><PermissionSelect locked={false} /></div>}
           </div>
           <div className={css.trailing}>

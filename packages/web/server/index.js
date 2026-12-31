@@ -241,6 +241,29 @@ function createApp({ engine, hub, token, uploadsDir, frontend, privacy }) {
     }
   })
 
+  app.get('/api/conversations/:id/artifact', async c => {
+    const rel = String(c.req.query('path') || '').trim()
+    if (!rel) return c.text('Missing path', 400)
+    try {
+      const conversation = await engine.snapshot(c.req.param('id'))
+      const root = await fs.realpath(conversation.workspace)
+      const resolved = await fs.realpath(path.isAbsolute(rel) ? rel : path.resolve(root, rel))
+      if (resolved !== root && !resolved.startsWith(root + path.sep)) {
+        return c.text('Outside workspace', 403)
+      }
+      const stat = await fs.stat(resolved)
+      if (!stat.isFile()) return c.text('Not a file', 400)
+      const bytes = await fs.readFile(resolved)
+      const name = path.basename(resolved)
+      const asciiName = name.replace(/[^\x20-\x7E]/g, '_').replace(/["\\]/g, '_') || 'artifact'
+      c.header('Content-Type', 'application/octet-stream')
+      c.header('Content-Disposition', `attachment; filename="${asciiName}"; filename*=UTF-8''${encodeURIComponent(name)}`)
+      return c.body(bytes)
+    } catch (error) {
+      return c.text(error.message || 'Not found', 404)
+    }
+  })
+
   app.get('/api/events', c => streamSSE(c, async stream => {
     hub.clients.add(stream)
     stream.onAbort(() => { hub.clients.delete(stream) })

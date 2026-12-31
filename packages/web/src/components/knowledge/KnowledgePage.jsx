@@ -1,11 +1,12 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import clsx from 'clsx'
-import { useLanguage, useTranslation } from '../../i18n.js'
+import { useLanguage, useNotice, useTranslation } from '../../i18n.js'
 import { useStore } from '../../store.js'
 import { Menu } from '../../ui/primitives.jsx'
 import { Icon } from '../../ui/Icon.jsx'
 import { FileTypeIcon } from '../../ui/FileTypeIcon.jsx'
 import { Markdown } from '../../ui/Markdown.jsx'
+import { displaySourceName } from './LibrarySwitch.jsx'
 import css from './KnowledgePage.module.css'
 
 const UPLOAD_ACCEPT = '.docx,.xlsx,.pptx,.pdf,.md,.markdown,.txt,.csv,.tsv,.json,.yaml,.yml,.sql,.log,.html,.htm,.mhtml,.mht,.eml,.emlx,.mbox'
@@ -39,6 +40,7 @@ function SlimToggle({ checked, onChange, label, disabled }) {
 export function KnowledgePage({ onBack }) {
   const t = useTranslation()
   const zh = useLanguage().startsWith('zh')
+  const notice = useNotice()
   const { api, pick, guard } = useStore.getState()
   const settings = useStore(s => s.settings)
   const kbBuild = useStore(s => s.kbBuild)
@@ -78,6 +80,7 @@ export function KnowledgePage({ onBack }) {
   const [customPreview, setCustomPreview] = useState(null)
   const [previewRefs, setPreviewRefs] = useState(() => new Set())
   const [previewRedact, setPreviewRedact] = useState(true)
+  const [previewError, setPreviewError] = useState('')
 
   const [mailThreads, setMailThreads] = useState([])
   const [mailDecisions, setMailDecisions] = useState([])
@@ -272,9 +275,15 @@ export function KnowledgePage({ onBack }) {
     if (!q || qaBusy) return
     setQaBusy(true)
     setCustomPreview(null)
+    setPreviewError('')
     try {
       const history = qaItems.slice(-2).map(it => ({ question: it.query, answer: it.answer }))
-      const res = await api('kbAsk', { query: q, sourceId: qaScope, history })
+      const scopeParams = qaScope.startsWith('doc:')
+        ? { docId: qaScope.slice(4) }
+        : qaScope.startsWith('src:')
+          ? { sourceId: qaScope.slice(4) }
+          : { sourceId: qaScope }
+      const res = await api('kbAsk', { query: q, ...scopeParams, history })
       if (res.preview) {
         setCustomPreview(res.preview)
         setPreviewRefs(new Set(res.preview.hits.map(h => h.ref)))
@@ -292,6 +301,7 @@ export function KnowledgePage({ onBack }) {
   async function handleConfirmCustom() {
     if (!customPreview || qaBusy) return
     setQaBusy(true)
+    setPreviewError('')
     try {
       const res = await api('kbConfirmAsk', {
         token: customPreview.token,
@@ -300,8 +310,10 @@ export function KnowledgePage({ onBack }) {
       })
       setQaItems(cur => [...cur, { id: crypto.randomUUID(), query: customPreview.query, ...res }])
       setCustomPreview(null)
+      setPreviewError('')
       setQuestion('')
     } catch (error) {
+      setPreviewError(error.message)
       useStore.setState({ error: error.message })
     } finally {
       setQaBusy(false)
@@ -327,8 +339,10 @@ export function KnowledgePage({ onBack }) {
   async function handleSaveAsNote(item) {
     await guard(async () => {
       const refsText = (item.hits || []).map((h, i) => `- [${i + 1}] ${h.title} (${h.location})`).join('\n')
-      const content = `## 问题\n\n${item.query}\n\n## 结论\n\n${item.answer}${refsText ? `\n\n## 来源\n\n${refsText}` : ''}`
-      const saved = await api('kbSaveNoteDoc', { title: item.query.slice(0, 32), content, tags: ['问答沉淀'] })
+      const content = zh
+        ? `## 问题\n\n${item.query}\n\n## 结论\n\n${item.answer}${refsText ? `\n\n## 来源\n\n${refsText}` : ''}`
+        : `## Question\n\n${item.query}\n\n## Answer\n\n${item.answer}${refsText ? `\n\n## Sources\n\n${refsText}` : ''}`
+      const saved = await api('kbSaveNoteDoc', { title: item.query.slice(0, 32), content, tags: [zh ? '问答沉淀' : 'Q&A Note'] })
       await refreshAll()
       showFlash(zh ? `已沉淀至 ${saved.fileName}` : `Saved ${saved.fileName}`)
     })
@@ -559,7 +573,7 @@ export function KnowledgePage({ onBack }) {
                       <span className={clsx(css.chevron, expanded && css.chevronOpen)}>
                         <Icon name="triangle-right-fill" size={10} />
                       </span>
-                      <span className={css.sourceTitle} title={src.uri}>{src.name}</span>
+                      <span className={css.sourceTitle} title={src.uri}>{displaySourceName(src, zh)}</span>
                       <span className={css.sourceActions} onClick={e => e.stopPropagation()}>
                         {(src.kind === 'default' || src.kind === 'folder' || src.kind === 'mail') && (
                           <button type="button" className={css.miniBtn} title={zh ? '打开目录' : 'Open folder'}
@@ -856,6 +870,11 @@ export function KnowledgePage({ onBack }) {
                       <Icon name="shield-outline" size={15} />
                       <span>{zh ? `确认外发至 ${customPreview.origin}（${previewRefs.size} 段）` : `Confirm send to ${customPreview.origin}`}</span>
                     </div>
+                    {previewError && (
+                      <div role="alert" style={{ padding: '7px 10px', borderRadius: 8, fontSize: 12.5, background: 'var(--dsw-alias-state-error-tertiary)', color: 'var(--dsw-alias-state-error-primary)' }}>
+                        {notice(previewError)}
+                      </div>
+                    )}
                     <div className={css.previewList}>
                       {customPreview.hits.map((h, i) => (
                         <label key={h.ref} className={css.previewRow}>
@@ -894,7 +913,16 @@ export function KnowledgePage({ onBack }) {
                 <div className={css.qaComposerBox}>
                   <select className={css.scopeSelect} value={qaScope} onChange={e => setQaScope(e.target.value)}>
                     <option value="">{zh ? '全部来源' : 'All sources'}</option>
-                    {enabledSources.map(s => <option key={s.id} value={s.id}>{s.name}</option>)}
+                    {enabledSources.length > 0 && (
+                      <optgroup label={zh ? '按来源' : 'Sources'}>
+                        {enabledSources.map(s => <option key={s.id} value={`src:${s.id}`}>{displaySourceName(s, zh)}</option>)}
+                      </optgroup>
+                    )}
+                    {documents.filter(d => d.sourceEnabled).length > 0 && (
+                      <optgroup label={zh ? '指定文件' : 'Specific file'}>
+                        {documents.filter(d => d.sourceEnabled).map(d => <option key={d.id} value={`doc:${d.id}`}>{d.title}</option>)}
+                      </optgroup>
+                    )}
                   </select>
                   <textarea className={css.qaTextarea} rows={1} value={question}
                     placeholder={zh ? '输入问题，Enter 发送…' : 'Ask a question…'}

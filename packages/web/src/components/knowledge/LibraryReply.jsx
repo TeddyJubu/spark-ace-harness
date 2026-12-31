@@ -1,11 +1,12 @@
 import { useState } from 'react'
 import clsx from 'clsx'
-import { useLanguage, useTranslation } from '../../i18n.js'
+import { useLanguage, useNotice, useTranslation } from '../../i18n.js'
 import { useStore } from '../../store.js'
 import { Button } from '../../ui/primitives.jsx'
 import { Icon } from '../../ui/Icon.jsx'
 import { FileTypeIcon } from '../../ui/FileTypeIcon.jsx'
 import { Markdown } from '../../ui/Markdown.jsx'
+import { displaySourceName } from './LibrarySwitch.jsx'
 import css from './LibraryReply.module.css'
 
 function downloadBase64({ name, content }) {
@@ -20,7 +21,7 @@ function downloadBase64({ name, content }) {
 
 export function LibraryTurn({ turn }) {
   const zh = useLanguage().startsWith('zh')
-  const { api, guard } = useStore.getState()
+  const { api, guard, setComposerDraft } = useStore.getState()
   const [openIdx, setOpenIdx] = useState(null)
   const [saved, setSaved] = useState(false)
   const active = openIdx !== null ? turn.hits?.[openIdx] : null
@@ -40,10 +41,14 @@ export function LibraryTurn({ turn }) {
 
   const saveAsNote = () => void guard(async () => {
     const refs = (turn.hits || []).map((h, i) => `- [${i + 1}] ${h.title} (${h.location})`).join('\n')
-    const content = `## 问题\n\n${turn.query}\n\n## 结论\n\n${turn.answer}${refs ? `\n\n## 参考来源\n\n${refs}` : ''}`
-    await api('kbSaveNoteDoc', { title: turn.query.slice(0, 32), content, tags: ['对话沉淀'] })
+    const content = zh
+      ? `## 问题\n\n${turn.query}\n\n## 结论\n\n${turn.answer}${refs ? `\n\n## 参考来源\n\n${refs}` : ''}`
+      : `## Question\n\n${turn.query}\n\n## Answer\n\n${turn.answer}${refs ? `\n\n## Sources\n\n${refs}` : ''}`
+    await api('kbSaveNoteDoc', { title: turn.query.slice(0, 32), content, tags: [zh ? '对话沉淀' : 'Chat Note'] })
     setSaved(true)
   })
+
+  const tagLabel = displaySourceName(turn.sourceName, zh) || (zh ? '知识库' : 'Library')
 
   return (
     <div className={css.turn}>
@@ -51,7 +56,7 @@ export function LibraryTurn({ turn }) {
         <div className={css.userBubble}>
           <span className={css.modeTag}>
             <Icon name="database-outline" size={11} />
-            <span>{turn.sourceName || (zh ? '知识库' : 'Library')}</span>
+            <span>{tagLabel}</span>
           </span>
           <span>{turn.query}</span>
         </div>
@@ -106,6 +111,10 @@ export function LibraryTurn({ turn }) {
           </div>
         )}
         <div className={css.actions}>
+          <button type="button" className={css.actionBtn} onClick={() => setComposerDraft(turn.query)}>
+            <Icon name="edit-outline" size={12} />
+            <span>{zh ? '编辑重发' : 'Edit'}</span>
+          </button>
           <button type="button" className={css.actionBtn} disabled={saved} onClick={saveAsNote}>
             <Icon name={saved ? 'check-outline' : 'save-outline'} size={12} />
             <span>{saved ? (zh ? '已沉淀' : 'Saved') : (zh ? '沉淀为笔记' : 'Save note')}</span>
@@ -131,7 +140,8 @@ export function LibraryTurn({ turn }) {
 export function LibraryPending({ conversationId, pending }) {
   const t = useTranslation()
   const zh = useLanguage().startsWith('zh')
-  const { confirmLibraryChat, cancelLibraryChat } = useStore.getState()
+  const notice = useNotice()
+  const { confirmLibraryChat, cancelLibraryChat, setComposerDraft } = useStore.getState()
   const [selected, setSelected] = useState(() => new Set((pending.preview?.hits || []).map(h => h.ref)))
   const [redact, setRedact] = useState(true)
 
@@ -160,6 +170,16 @@ export function LibraryPending({ conversationId, pending }) {
           ? `向外部模型 (${preview.origin} · ${preview.modelId}) 发送 ${selected.size} 条知识库片段前请确认`
           : `Confirm sending ${selected.size} library excerpts to ${preview.origin}`}
       </strong>
+      {pending.query && (
+        <div style={{ fontSize: 12.5, color: 'var(--dsw-alias-label-secondary)' }}>
+          {zh ? '待发送问题：' : 'Question: '}<span>{pending.query}</span>
+        </div>
+      )}
+      {pending.error && (
+        <div role="alert" style={{ padding: '7px 10px', borderRadius: 8, fontSize: 12.5, background: 'var(--dsw-alias-state-error-tertiary)', color: 'var(--dsw-alias-state-error-primary)' }}>
+          {notice(pending.error)}
+        </div>
+      )}
       {preview.hits.map((h, i) => (
         <label key={h.ref} style={{ display: 'flex', gap: 6, alignItems: 'flex-start' }}>
           <input type="checkbox" checked={selected.has(h.ref)}
@@ -173,10 +193,13 @@ export function LibraryPending({ conversationId, pending }) {
           <span>{zh ? '发送前经本机脱敏引擎脱敏' : 'Redact locally before sending'}</span>
         </label>
         <div style={{ display: 'flex', gap: 6 }}>
+          <Button size="sm" variant="ghost" onClick={() => { setComposerDraft(pending.query); cancelLibraryChat(conversationId) }}>
+            {zh ? '回到输入框编辑' : 'Edit message'}
+          </Button>
           <Button size="sm" variant="ghost" onClick={() => cancelLibraryChat(conversationId)}>{t('取消')}</Button>
           <Button size="sm" variant="primary" disabled={!selected.size}
             onClick={() => void confirmLibraryChat(conversationId, [...selected], redact)}>
-            {zh ? '确认发送' : 'Confirm'}
+            {pending.error ? (zh ? '重试发送' : 'Retry') : (zh ? '确认发送' : 'Confirm')}
           </Button>
         </div>
       </div>

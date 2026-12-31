@@ -14,11 +14,13 @@ import {
   validatePublicWebUrl,
 } from '../src/knowledge/ingest.js'
 import { KnowledgeService } from '../src/knowledge/service.js'
-import { parseJsonObject, validateFacts } from '../src/knowledge/synthesizer.js'
+import { parseJsonObject, preferEnglish, validateFacts } from '../src/knowledge/synthesizer.js'
 import { safeBrowserUrl, sameDocumentUrl } from '../src/knowledge/browser.js'
 import { extractMhtmlDocument } from '../src/knowledge/mail.js'
 import { ConversationStore } from '../src/engine/store.js'
 import { deliverableProblem } from '../src/policy/delivery-check.js'
+import { LlamaRuntime } from '../src/model/llama-runtime.js'
+import { noticeText } from '../src/locale.js'
 
 test('parseJsonObject extracts the first balanced JSON object even with trailing text or braces', () => {
   const raw = '{"summary":"结论 {内部括号}","points":[{"kind":"共识","text":"ok","refs":[1]}]} 补充说明 {"extra":true}'
@@ -536,4 +538,131 @@ test('pluggable mail connector protocol discovers and ingests external sources c
   const decisions = kb.mailDecisions({ sourceId: src.id })
   assert.equal(decisions.length, 1)
   assert.match(decisions[0].decision, /可插拔邮件连接器/)
+})
+
+test('LlamaRuntime reports actionable errors on unsupported targets and missing manifests with English localization', async t => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'llama-runtime-missing-'))
+  t.after(() => fs.rm(dir, { recursive: true, force: true }))
+
+  const unsupported = new LlamaRuntime({
+    directory: path.join(dir, 'linux-x64'),
+    root: dir,
+    pin: { commit: 'abc', repository: 'x/y', targets: { 'other-target': { backends: ['cpu'] } } },
+  })
+  await assert.rejects(unsupported.executable(), err => {
+    assert.match(err.message, /暂无预编译本地推理运行时/)
+    const en = noticeText(err.message, 'en')
+    assert.match(en, /No prebuilt local inference runtime is published for/)
+    assert.match(en, /docs\/RELEASING\.md/)
+    return true
+  })
+
+  const currentTarget = `${process.platform}-${process.arch}`
+  const missingManifest = new LlamaRuntime({
+    directory: path.join(dir, currentTarget),
+    root: dir,
+    pin: { commit: 'abc', repository: 'x/y', targets: { [currentTarget]: { backends: ['cpu'] } } },
+  })
+  await assert.rejects(missingManifest.revision(), err => {
+    assert.match(err.message, /缺少本地推理运行时清单/)
+    const en = noticeText(err.message, 'en')
+    assert.match(en, /Local inference runtime manifest is missing/)
+    assert.match(en, /pnpm runtime:fetch/)
+    return true
+  })
+})
+
+test('failed redaction remains fail-closed while preserving preview token for retry, single-doc filtering works, and English queries stay in English', async t => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'kb-issue17-'))
+  let modelServer = null
+  let kb = null
+  t.after(async () => {
+    try { kb?.close() } finally {
+      try {
+        if (modelServer) {
+          modelServer.closeAllConnections()
+          await new Promise(resolve => modelServer.close(resolve))
+        }
+      } finally {
+        await fs.rm(dir, { recursive: true, force: true })
+      }
+    }
+  })
+
+  const seenSystemPrompts = []
+  modelServer = createServer(async (req, res) => {
+    let raw = ''
+    for await (const chunk of req) raw += chunk
+    const body = JSON.parse(raw)
+    seenSystemPrompts.push(body.messages[0]?.content || '')
+    res.writeHead(200, { 'Content-Type': 'application/json' })
+    res.end(JSON.stringify({ choices: [{ message: { content: 'Alpha budget cap is $500k [1].' } }] }))
+  })
+  await new Promise(resolve => modelServer.listen(0, '127.0.0.1', resolve))
+  const baseUrl = `http://127.0.0.1:${modelServer.address().port}/v1`
+
+  const conversations = new ConversationStore(dir)
+  let activeModel = { source: 'local', id: 'spark-x2.6-1.7b' }
+  kb = new KnowledgeService({
+    dataDir: dir,
+    conversations,
+    python: null,
+    pythonStatus: { state: 'idle' },
+    settings: () => ({ language: 'en', model: activeModel }),
+    models: { endpoint: () => ({ baseUrl, modelId: 'spark-x2.6-1.7b', providerKey: 'k', outputTokenLimit: 4096 }) },
+    snapshot: id => conversations.get(id),
+  })
+  kb.defaultDocsDir = path.join(dir, 'default-docs')
+  await kb.initialize()
+
+  await kb.uploadFilesToDefault([
+    { name: 'alpha-plan.md', buffer: Buffer.from('# Alpha Plan\nThe Alpha budget cap is $500k and approved by Alice Smith.', 'utf8') },
+    { name: 'beta-plan.md', buffer: Buffer.from('# Beta Plan\nThe Beta budget cap is $900k and approved by Bob Jones.', 'utf8') },
+  ])
+  const docs = kb.listDocuments({})
+  const alphaDoc = docs.find(d => d.title === 'alpha-plan.md')
+  assert.ok(alphaDoc)
+
+  // 1. Single-file docId scoping returns only chunks from alpha-plan.md
+  const scopedHits = kb.search({ query: 'budget cap', docId: alphaDoc.id })
+  assert.ok(scopedHits.hits.length >= 1)
+  assert.ok(scopedHits.hits.every(h => h.docId === alphaDoc.id))
+
+  // 2. Empty retrieval in English returns localized English fallback (no Chinese leak)
+  const emptyRes = await kb.ask({ query: 'quantum teleportation roadmap', docId: alphaDoc.id })
+  assert.match(emptyRes.answer, /No matching excerpts were found/)
+  assert.equal(preferEnglish('What is the Alpha budget cap?', { language: 'en' }), true)
+
+  // 3. English Q&A uses English system prompt and records docId + file title in chat turn
+  const conv = await conversations.create({ workspace: dir })
+  const turnRes = await kb.askInChat(conv.id, { text: 'What is the Alpha budget cap?', docId: alphaDoc.id })
+  assert.equal(turnRes.turn.docId, alphaDoc.id)
+  assert.equal(turnRes.turn.sourceName, 'alpha-plan.md')
+  assert.match(seenSystemPrompts.at(-1), /You are a rigorous local knowledge library assistant/)
+
+  // 4. Custom model + failed local redaction stays fail-closed, translates error to English, AND keeps token reusable on retry
+  activeModel = { source: 'custom', baseUrl, modelId: 'cloud-en', apiKey: 'k', contextWindow: 32768, outputTokenLimit: 4096 }
+  const callsBefore = seenSystemPrompts.length
+  const previewRes = await kb.ask({ query: 'Who approved Alpha budget?', docId: alphaDoc.id })
+  assert.ok(previewRes.preview?.token)
+  const refs = previewRes.preview.hits.map(h => h.ref)
+
+  await assert.rejects(
+    kb.confirmCustomAsk({ token: previewRes.preview.token, selectedRefs: refs, redact: true, redactFn: async () => ({ output: '' }) }),
+    err => {
+      assert.equal(noticeText(err.message, 'en'), 'Local redaction did not return a valid result; external transmission was aborted.')
+      return true
+    },
+  )
+  assert.equal(seenSystemPrompts.length, callsBefore, 'External model must NOT be called when redaction fails')
+
+  // Retry with the exact same preview token succeeds once redaction returns valid output
+  const retried = await kb.confirmCustomAsk({
+    token: previewRes.preview.token,
+    selectedRefs: refs,
+    redact: true,
+    redactFn: async text => ({ output: text.replaceAll('Alice Smith', '[PERSON_1]') }),
+  })
+  assert.equal(retried.redacted, true)
+  assert.equal(seenSystemPrompts.length, callsBefore + 1)
 })
